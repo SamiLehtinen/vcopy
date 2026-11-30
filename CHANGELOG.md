@@ -4,6 +4,18 @@ All notable changes to `vcopy` starting from the initial public binary release (
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30 — Metadata-first incremental sync, opt-in `--checksum`, & cross-platform cache hints
+
+### Added
+- **Opt-in `--checksum` (alias `--crc32`) sync flag & config option:** Forces full source CRC32 comparison even when file size and exact `mtime_ns` match `baseline.json`.
+- **Cross-platform one-shot cache eviction (`compute_file_crc32_uncached` & copy hints):**
+  - **Linux:** Rolling `1 MiB` `POSIX_FADV_DONTNEED` + `POSIX_FADV_SEQUENTIAL`/`NOREUSE` for `>= 1 MiB` files on `verify`, `--dry-run`, initial destination ingestion, and unchanged CRC32 scans.
+  - **macOS:** `fcntl(F_NOCACHE, 1)` (plus `F_RDAHEAD` on readers) for `>= 1 MiB` copies and one-shot CRC32 reads to avoid evicting desktop RAM.
+  - **Windows:** `FILE_FLAG_SEQUENTIAL_SCAN` on one-shot CRC32 reads in addition to large file copies.
+
+### Changed
+- **Metadata-first incremental sync by default:** Incremental `sync` now skips reading unchanged files when `(size, exact mtime_ns)` match `baseline.json` (reusing the recorded `crc32`), automatically falls back to an uncached CRC32 check within the 2-second FAT32/exFAT timestamp rounding window, and streams CRC32 on the fly during `copy_atomic_with_crc32` so new/modified files are only read once.
+
 ## [0.4.0] - 2026-11-23 — Decoupled 3-slot copy pipeline, Windows lock fix & release automation
 
 ### Added

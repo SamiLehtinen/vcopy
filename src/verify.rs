@@ -8,7 +8,7 @@ use crate::history::{
 };
 use crate::models::{FileState, SnapshotManifest};
 use crate::util::{
-    compute_file_crc32, format_size, get_file_metadata, is_reserved_flat_name,
+    compute_file_crc32_uncached, format_size, get_file_metadata, is_reserved_flat_name,
     is_safe_relative_path, normalize_rel_path,
 };
 
@@ -172,7 +172,7 @@ fn verify_file_state(
         return;
     }
 
-    match compute_file_crc32(file_on_disk) {
+    match compute_file_crc32_uncached(file_on_disk) {
         Ok(actual_crc) => {
             if let Some(expected_crc) = state.crc32 {
                 if actual_crc != expected_crc {

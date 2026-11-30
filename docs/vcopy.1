@@ -1,4 +1,4 @@
-.TH VCOPY 1 "November 2026" "vcopy 0.4.0" "User Commands"
+.TH VCOPY 1 "November 2026" "vcopy 0.4.1" "User Commands"
 .SH NAME
 vcopy \- directly browseable, zero-link, multi-platform backup and sync tool with historical versioning
 .SH SYNOPSIS
@@ -201,6 +201,9 @@ Allow missing source paths without aborting the backup run.
 .TP
 .BR \-\-dry-run
 Perform a trial run without making any filesystem modifications.
+.TP
+.BR \-\-checksum ", " \-\-crc32
+Compare source files by CRC32 checksum even when size and exact modification timestamp match (slower; reads all source files). By default, incremental sync skips unchanged files using size and exact nanosecond mtime, falling back to CRC32 only within the 2-second FAT/exFAT rounding window.
 .TP
 .BR \-v ", " \-\-verbose
 Print detailed information about copied, modified, and deleted files.

@@ -34,7 +34,8 @@ src/
 ├── verify.rs        # Repository integrity & bit-rot verification engine (hierarchical & flat modes)
 ├── exclude.rs       # Glob pattern exclusion & .vcopyignore directory filter engine
 ├── lock.rs          # Advisory concurrency lock with PID-file fallback
-├── util.rs          # Atomic copy, SIMD CRC32, nanosecond timestamps, safety guards, path validation
+├── copy_pipeline.rs # Persistent single-writer 3-slot ring-buffer copy pipeline (>= 2 MiB)
+├── util.rs          # Atomic copy, streaming SIMD CRC32, nanosecond timestamps, cache hints, safety guards, path validation
 └── manual.rs        # Embedded ASCII & Markdown user manuals
 
 tests/

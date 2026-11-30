@@ -15,10 +15,10 @@ use crate::history::{
 use crate::lock::{acquire_flat_lock, acquire_lock};
 use crate::models::{FileChange, FileState, FlatManifest, RunSummary, SnapshotManifest};
 use crate::util::{
-    build_mappings, cleanup_empty_parents, compute_file_crc32, copy_atomic, get_file_metadata,
-    get_file_permissions, is_reserved_flat_name, is_safe_flat_filename, is_safe_relative_path,
-    normalize_rel_path, parse_version_filename, sanitize_segment, split_stem_ext,
-    validate_sync_paths,
+    build_mappings, cleanup_empty_parents, compute_file_crc32, compute_file_crc32_uncached,
+    copy_atomic_with_crc32, get_file_metadata, get_file_permissions, is_reserved_flat_name,
+    is_safe_flat_filename, is_safe_relative_path, normalize_rel_path, parse_version_filename,
+    sanitize_segment, split_stem_ext, validate_sync_paths,
 };
 
 static COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -28,6 +28,7 @@ pub struct SyncOptions {
     pub flatten: bool,
     pub flat_date: bool,
     pub dry_run: bool,
+    pub checksum: bool,
     pub verbose: bool,
     pub preserve_permissions: bool,
     pub force: bool,
@@ -130,7 +131,7 @@ fn run_create_standard(
                                 archive_name: None,
                                 size,
                                 mtime_ns,
-                                crc32: compute_file_crc32(path).ok(),
+                                crc32: compute_file_crc32_uncached(path).ok(),
                                 mode,
                                 readonly,
                             },
@@ -145,7 +146,6 @@ fn run_create_standard(
 
     let mut current_source_paths: HashSet<String> = HashSet::new();
     let mut discovered_files: Vec<DiscoveredFile> = Vec::new();
-    let mut new_state: Vec<FileState> = Vec::new();
 
     for m in &mappings {
         let src_root = Path::new(&m.source_path);
@@ -193,22 +193,20 @@ fn run_create_standard(
             }
 
             if let Ok((size, mtime_ns, _)) = get_file_metadata(src_root) {
-                let crc32 = compute_file_crc32(src_root).ok();
+                let crc32 = resolve_source_crc32(
+                    src_root,
+                    &rel_str,
+                    size,
+                    mtime_ns,
+                    &baseline_map,
+                    opts.checksum,
+                    opts.dry_run,
+                );
                 let (mode, readonly) = if opts.preserve_permissions {
                     get_file_permissions(src_root)
                 } else {
                     (None, None)
                 };
-                new_state.push(FileState {
-                    path: rel_str.clone(),
-                    stored_name: None,
-                    archive_name: None,
-                    size,
-                    mtime_ns,
-                    crc32,
-                    mode,
-                    readonly,
-                });
                 discovered_files.push(DiscoveredFile {
                     src_path: src_root.to_path_buf(),
                     rel_str,
@@ -283,22 +281,20 @@ fn run_create_standard(
                     }
 
                     if let Ok((size, mtime_ns, _)) = get_file_metadata(path) {
-                        let crc32 = compute_file_crc32(path).ok();
+                        let crc32 = resolve_source_crc32(
+                            path,
+                            &rel_str,
+                            size,
+                            mtime_ns,
+                            &baseline_map,
+                            opts.checksum,
+                            opts.dry_run,
+                        );
                         let (mode, readonly) = if opts.preserve_permissions {
                             get_file_permissions(path)
                         } else {
                             (None, None)
                         };
-                        new_state.push(FileState {
-                            path: rel_str.clone(),
-                            stored_name: None,
-                            archive_name: None,
-                            size,
-                            mtime_ns,
-                            crc32,
-                            mode,
-                            readonly,
-                        });
                         discovered_files.push(DiscoveredFile {
                             src_path: path.to_path_buf(),
                             rel_str,
@@ -400,7 +396,7 @@ fn run_create_standard(
         summary: &mut summary,
     };
 
-    for df in &discovered_files {
+    for df in &mut discovered_files {
         eval_file(df, &mut eval_ctx)?;
     }
 
@@ -410,6 +406,20 @@ fn run_create_standard(
         }
         return Ok(None);
     }
+
+    let new_state: Vec<FileState> = discovered_files
+        .into_iter()
+        .map(|df| FileState {
+            path: df.rel_str,
+            stored_name: None,
+            archive_name: None,
+            size: df.size,
+            mtime_ns: df.mtime_ns,
+            crc32: df.crc32,
+            mode: df.mode,
+            readonly: df.readonly,
+        })
+        .collect();
 
     let live_snap_name = if had_prior_state && raw_now_name <= archive_snap_name {
         let next_base =
@@ -569,7 +579,7 @@ fn run_create_flat(
                                 archive_name: None,
                                 size,
                                 mtime_ns,
-                                crc32: compute_file_crc32(&entry.path()).ok(),
+                                crc32: compute_file_crc32_uncached(&entry.path()).ok(),
                                 mode,
                                 readonly,
                             },
@@ -639,7 +649,15 @@ fn run_create_flat(
             }
 
             if let Ok((size, mtime_ns, _)) = get_file_metadata(src_root) {
-                let crc32 = compute_file_crc32(src_root).ok();
+                let crc32 = resolve_source_crc32(
+                    src_root,
+                    &rel_str,
+                    size,
+                    mtime_ns,
+                    &baseline_map,
+                    opts.checksum,
+                    opts.dry_run,
+                );
                 let (mode, readonly) = if opts.preserve_permissions {
                     get_file_permissions(src_root)
                 } else {
@@ -724,7 +742,15 @@ fn run_create_flat(
                         .unwrap_or_else(|| "file".to_string());
 
                     if let Ok((size, mtime_ns, _)) = get_file_metadata(path) {
-                        let crc32 = compute_file_crc32(path).ok();
+                        let crc32 = resolve_source_crc32(
+                            path,
+                            &rel_str,
+                            size,
+                            mtime_ns,
+                            &baseline_map,
+                            opts.checksum,
+                            opts.dry_run,
+                        );
                         let (mode, readonly) = if opts.preserve_permissions {
                             get_file_permissions(path)
                         } else {
@@ -871,8 +897,8 @@ fn run_create_flat(
     // 2. Process additions, modifications, and untouched files
     let mut new_state: Vec<FileState> = Vec::new();
 
-    for (df, stored_name) in &discovered_files {
-        let dest_file = dest.join(stored_name);
+    for (df, stored_name) in &mut discovered_files {
+        let dest_file = dest.join(&*stored_name);
         let dest_exists = dest_file.is_file();
 
         match baseline_map.get(&df.rel_str) {
@@ -890,7 +916,9 @@ fn run_create_flat(
                 existing_on_disk.insert(stored_name.clone());
                 if !opts.dry_run {
                     let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let copied = copy_atomic(&df.src_path, &dest_file, pid, counter)?;
+                    let (copied, crc32) =
+                        copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter)?;
+                    df.crc32 = Some(crc32);
                     summary.bytes_transferred += copied;
                 }
                 if opts.verbose {
@@ -934,7 +962,9 @@ fn run_create_flat(
                             fs::rename(&dest_file, &hist_file)?;
                         }
                         let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let copied = copy_atomic(&df.src_path, &dest_file, pid, counter)?;
+                        let (copied, crc32) =
+                            copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter)?;
+                        df.crc32 = Some(crc32);
                         summary.bytes_transferred += copied;
                     }
                     if opts.verbose {
@@ -954,7 +984,9 @@ fn run_create_flat(
                     existing_on_disk.insert(stored_name.clone());
                     if !opts.dry_run {
                         let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let copied = copy_atomic(&df.src_path, &dest_file, pid, counter)?;
+                        let (copied, crc32) =
+                            copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter)?;
+                        df.crc32 = Some(crc32);
                         summary.bytes_transferred += copied;
                     }
                     if opts.verbose {
@@ -1194,6 +1226,52 @@ struct EvalContext<'a> {
     summary: &'a mut RunSummary,
 }
 
+/// Determines the CRC32 for a discovered source file during the scan phase:
+/// - If `checksum` (`--checksum`) is enabled: always read and hash the source file
+///   (dropping OS page cache via `DONTNEED` when unchanged or in `--dry-run`, and keeping
+///   it warm when the file is about to be copied).
+/// - Otherwise (default metadata-first mode):
+///   - Exact `(size, mtime_ns)` match against `baseline_map`: reuse `base.crc32` with zero
+///     file reads.
+///   - Same `size` and `mtime_ns` within the 2-second FAT32/exFAT slip window (when
+///     `base.crc32.is_some()`): hash with `compute_file_crc32_uncached` to verify whether
+///     the file actually changed or only experienced FAT/exFAT timestamp rounding.
+///   - New or modified file (`None` in baseline, size differs, or mtime differs > 2s):
+///     return `None` here so we don't read the file twice; `copy_atomic_with_crc32` streams
+///     the CRC32 on the fly during the copy pass.
+fn resolve_source_crc32(
+    path: &Path,
+    rel_str: &str,
+    size: u64,
+    mtime_ns: i64,
+    baseline_map: &BTreeMap<String, FileState>,
+    checksum: bool,
+    dry_run: bool,
+) -> Option<u32> {
+    if checksum {
+        let likely_unchanged = baseline_map.get(rel_str).is_some_and(|base| {
+            base.size == size && base.mtime_ns.abs_diff(mtime_ns) <= 2_000_000_000
+        });
+        return if dry_run || likely_unchanged {
+            compute_file_crc32_uncached(path).ok()
+        } else {
+            compute_file_crc32(path).ok()
+        };
+    }
+
+    let base = baseline_map.get(rel_str)?;
+    if base.size != size {
+        return None;
+    }
+    if base.mtime_ns == mtime_ns {
+        return base.crc32;
+    }
+    if base.crc32.is_some() && base.mtime_ns.abs_diff(mtime_ns) <= 2_000_000_000 {
+        return compute_file_crc32_uncached(path).ok();
+    }
+    None
+}
+
 fn is_file_content_modified(base: &FileState, df: &DiscoveredFile) -> bool {
     if base.size != df.size {
         return true;
@@ -1215,16 +1293,16 @@ fn is_file_content_modified(base: &FileState, df: &DiscoveredFile) -> bool {
     false
 }
 
-fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
-    let rel_str = &df.rel_str;
-    let dest_file = ctx.dest.join(rel_str);
+fn eval_file(df: &mut DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
+    let rel_str = df.rel_str.clone();
+    let dest_file = ctx.dest.join(&rel_str);
     let dest_exists = dest_file.is_file();
 
-    match ctx.baseline_map.get(rel_str) {
+    match ctx.baseline_map.get(&rel_str) {
         None => {
             // Brand new file
             ctx.changes.push(FileChange {
-                path: rel_str.to_string(),
+                path: rel_str.clone(),
                 action: "new".to_string(),
                 prior_size: None,
                 prior_mtime_ns: None,
@@ -1234,7 +1312,9 @@ fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
             ctx.summary.files_copied += 1;
             if !ctx.opts.dry_run {
                 let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let copied = copy_atomic(&df.src_path, &dest_file, ctx.pid, counter)?;
+                let (copied, crc32) =
+                    copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter)?;
+                df.crc32 = Some(crc32);
                 ctx.summary.bytes_transferred += copied;
             }
             if ctx.opts.verbose {
@@ -1248,7 +1328,7 @@ fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
 
             if is_content_modified {
                 ctx.changes.push(FileChange {
-                    path: rel_str.to_string(),
+                    path: rel_str.clone(),
                     action: "modified".to_string(),
                     prior_size: Some(base.size),
                     prior_mtime_ns: Some(base.mtime_ns),
@@ -1259,14 +1339,16 @@ fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
 
                 if !ctx.opts.dry_run {
                     if dest_exists {
-                        let hist_target = ctx.snap_dir.join(rel_str);
+                        let hist_target = ctx.snap_dir.join(&rel_str);
                         if let Some(parent) = hist_target.parent() {
                             fs::create_dir_all(parent)?;
                         }
                         fs::rename(&dest_file, &hist_target)?;
                     }
                     let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let copied = copy_atomic(&df.src_path, &dest_file, ctx.pid, counter)?;
+                    let (copied, crc32) =
+                        copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter)?;
+                    df.crc32 = Some(crc32);
                     ctx.summary.bytes_transferred += copied;
                 }
                 if ctx.opts.verbose {
@@ -1276,7 +1358,7 @@ fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
                 // File was unchanged according to manifest, but missing on destination disk!
                 // Self-healing: re-copy to destination
                 ctx.changes.push(FileChange {
-                    path: rel_str.to_string(),
+                    path: rel_str.clone(),
                     action: "restored_missing".to_string(),
                     prior_size: Some(base.size),
                     prior_mtime_ns: Some(base.mtime_ns),
@@ -1286,7 +1368,9 @@ fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
                 ctx.summary.files_copied += 1;
                 if !ctx.opts.dry_run {
                     let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let copied = copy_atomic(&df.src_path, &dest_file, ctx.pid, counter)?;
+                    let (copied, crc32) =
+                        copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter)?;
+                    df.crc32 = Some(crc32);
                     ctx.summary.bytes_transferred += copied;
                 }
                 if ctx.opts.verbose {
@@ -1296,7 +1380,7 @@ fn eval_file(df: &DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
                 // Only file permissions changed (or -p was newly enabled); update manifest metadata
                 // without duplicating unchanged file contents in the snapshot directory.
                 ctx.changes.push(FileChange {
-                    path: rel_str.to_string(),
+                    path: rel_str.clone(),
                     action: "permissions".to_string(),
                     prior_size: Some(base.size),
                     prior_mtime_ns: Some(base.mtime_ns),

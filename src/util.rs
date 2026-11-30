@@ -7,17 +7,66 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::copy_pipeline::CopyPipeline;
 use crate::models::SourceMapping;
 
+/// Computes the CRC32 checksum of a file, leaving its pages in the OS page cache.
+/// Use this when the file is likely to be read again immediately (e.g. before `copy_atomic`).
 pub fn compute_file_crc32(path: &Path) -> io::Result<u32> {
-    let mut file = File::open(path)?;
-    let mut hasher = crc32fast::Hasher::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
+    compute_file_crc32_inner(path, false)
+}
+
+/// Computes the CRC32 checksum of a file while hinting to the OS that its pages
+/// will not be needed again (rolling `POSIX_FADV_DONTNEED` on Linux for files >= 1 MiB).
+/// Use this for one-shot reads such as `verify`, `--dry-run`, or scanning unchanged/baseline files.
+pub fn compute_file_crc32_uncached(path: &Path) -> io::Result<u32> {
+    compute_file_crc32_inner(path, true)
+}
+
+fn compute_file_crc32_inner(path: &Path, drop_cache: bool) -> io::Result<u32> {
+    let mut file = open_src_for_copy(path, drop_cache)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let evict_cache = drop_cache
+        && file
+            .metadata()
+            .map(|m| m.len() >= LARGE_FILE_THRESHOLD)
+            .unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    if evict_cache {
+        advise_sequential_noreuse(&file);
     }
+    #[cfg(target_os = "macos")]
+    if evict_cache {
+        advise_nocache_macos(&file, true);
+    }
+
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buffer = [0u8; SMALL_COPY_BUF_SIZE];
+    #[cfg(target_os = "linux")]
+    let mut total: u64 = 0;
+    #[cfg(target_os = "linux")]
+    let mut dropped: u64 = 0;
+
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buffer[..n]);
+        #[cfg(target_os = "linux")]
+        if evict_cache {
+            total += n as u64;
+            while total - dropped >= FADVISE_WINDOW_BYTES {
+                advise_dontneed(&file, dropped, FADVISE_WINDOW_BYTES);
+                dropped += FADVISE_WINDOW_BYTES;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if evict_cache && total > dropped {
+        advise_dontneed(&file, dropped, total - dropped);
+    }
+
     Ok(hasher.finalize())
 }
 
@@ -719,6 +768,18 @@ pub(crate) fn advise_dontneed(file: &File, offset: u64, len: u64) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn advise_nocache_macos(file: &File, is_reader: bool) {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    unsafe {
+        let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
+        if is_reader {
+            let _ = libc::fcntl(fd, libc::F_RDAHEAD, 1);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn preallocate_file(file: &File, size: u64) -> bool {
     if size == 0 {
@@ -754,9 +815,10 @@ fn copy_stream_large_sync(
     mut writer: File,
     src_size: u64,
     preallocated: bool,
-) -> io::Result<(File, u64)> {
+) -> io::Result<(File, u64, u32)> {
     let mut buf = vec![0u8; LARGE_COPY_BUF_SIZE];
     let mut total = 0u64;
+    let mut hasher = crc32fast::Hasher::new();
     #[cfg(target_os = "linux")]
     let mut dropped = 0u64;
 
@@ -767,6 +829,7 @@ fn copy_stream_large_sync(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        hasher.update(&buf[..n]);
         writer.write_all(&buf[..n])?;
         total += n as u64;
 
@@ -790,7 +853,7 @@ fn copy_stream_large_sync(
         advise_dontneed(&writer, dropped, rem);
     }
 
-    Ok((writer, total))
+    Ok((writer, total, hasher.finalize()))
 }
 
 fn copy_stream(
@@ -798,11 +861,12 @@ fn copy_stream(
     mut writer: File,
     src_size: u64,
     is_large: bool,
-) -> io::Result<(File, u64)> {
+) -> io::Result<(File, u64, u32)> {
     // Tier 1 (< 1 MiB): synchronous 64 KiB stack buffer, zero heap allocs or threads.
     if !is_large {
         let mut buf = [0u8; SMALL_COPY_BUF_SIZE];
         let mut total = 0u64;
+        let mut hasher = crc32fast::Hasher::new();
         loop {
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -810,16 +874,22 @@ fn copy_stream(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
+            hasher.update(&buf[..n]);
             writer.write_all(&buf[..n])?;
             total += n as u64;
         }
-        return Ok((writer, total));
+        return Ok((writer, total, hasher.finalize()));
     }
 
     #[cfg(target_os = "linux")]
     {
         advise_sequential_noreuse(reader);
         advise_sequential_noreuse(&writer);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        advise_nocache_macos(reader, true);
+        advise_nocache_macos(&writer, false);
     }
 
     let preallocated = preallocate_file(&writer, src_size);
@@ -858,7 +928,7 @@ fn copy_stream(
     let res = guard
         .as_mut()
         .expect("pipeline initialized above")
-        .copy_file(reader, writer, src_size, preallocated);
+        .copy_file_with_crc32(reader, writer, src_size, preallocated);
 
     if guard.as_ref().is_some_and(|p| p.is_dead()) {
         *guard = None;
@@ -868,6 +938,15 @@ fn copy_stream(
 }
 
 pub fn copy_atomic(src: &Path, dst: &Path, pid: u32, counter: u64) -> std::io::Result<u64> {
+    copy_atomic_with_crc32(src, dst, pid, counter).map(|(bytes, _)| bytes)
+}
+
+pub fn copy_atomic_with_crc32(
+    src: &Path,
+    dst: &Path,
+    pid: u32,
+    counter: u64,
+) -> std::io::Result<(u64, u32)> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -887,20 +966,21 @@ pub fn copy_atomic(src: &Path, dst: &Path, pid: u32, counter: u64) -> std::io::R
     // 2. Same-filesystem copy_file_range reflinks cannot occur (preserving the zero-links invariant).
     // 3. Large files use 3-tier streaming: 64 KiB stack (< 1 MiB), 1 MiB sync (1..2 MiB), or the
     //    decoupled 3x1 MiB ring-buffer pipeline (>= 2 MiB) with preallocation and platform cache hints.
-    let copy_res = (|| -> std::io::Result<u64> {
+    // 4. CRC32 is streamed on the fly during the single read pass, avoiding a second disk read.
+    let copy_res = (|| -> std::io::Result<(u64, u32)> {
         let mut reader = open_src_for_copy(src, is_large)?;
         let writer = create_dst_for_copy(&tmp_path, is_large)?;
-        let (writer, bytes) = copy_stream(&mut reader, writer, src_size, is_large)?;
+        let (writer, bytes, crc32) = copy_stream(&mut reader, writer, src_size, is_large)?;
         // Preserve modified timestamp on the already-open handle before closing
         if let Some(ref meta) = src_meta {
             if let Ok(mtime) = meta.modified() {
                 let _ = writer.set_times(FileTimes::new().set_modified(mtime));
             }
         }
-        Ok(bytes)
+        Ok((bytes, crc32))
     })();
-    let bytes = match copy_res {
-        Ok(b) => b,
+    let (bytes, crc32) = match copy_res {
+        Ok(res) => res,
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
@@ -911,7 +991,7 @@ pub fn copy_atomic(src: &Path, dst: &Path, pid: u32, counter: u64) -> std::io::R
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    Ok(bytes)
+    Ok((bytes, crc32))
 }
 
 pub fn cleanup_empty_parents(file_path: &Path, stop_at_root: &Path) {
@@ -1389,8 +1469,9 @@ mod tests {
             let w = create_dst_for_copy(&shrink_dst, true).unwrap();
             // Simulate src_size being larger than actual bytes read (concurrent shrink)
             let inflated_size = actual_data.len() as u64 + 2 * 1024 * 1024;
-            let (_w, written) = copy_stream(&mut r, w, inflated_size, true).unwrap();
+            let (_w, written, crc) = copy_stream(&mut r, w, inflated_size, true).unwrap();
             assert_eq!(written, actual_data.len() as u64);
+            assert_eq!(crc, compute_file_crc32(&shrink_src).unwrap());
         }
         assert_eq!(
             fs::metadata(&shrink_dst).unwrap().len(),
@@ -1618,6 +1699,35 @@ mod tests {
         for entry in fs::read_dir(base.join("out")).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
             assert!(!name.contains(".tmp."), "leftover temp file: {}", name);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_compute_file_crc32_uncached_matches_cached() {
+        let base =
+            std::env::temp_dir().join(format!("vcopy_crc32_uncached_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let sizes = [
+            0usize,
+            1234,
+            LARGE_FILE_THRESHOLD as usize,
+            2 * 1024 * 1024 + 777,
+        ];
+        for (idx, &size) in sizes.iter().enumerate() {
+            let path = base.join(format!("file_{}.bin", idx));
+            let mut data = vec![0u8; size];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8;
+            }
+            fs::write(&path, &data).unwrap();
+
+            let cached = compute_file_crc32(&path).unwrap();
+            let uncached = compute_file_crc32_uncached(&path).unwrap();
+            assert_eq!(cached, uncached, "CRC32 mismatch for size {}", size);
         }
 
         let _ = fs::remove_dir_all(&base);

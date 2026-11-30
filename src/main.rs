@@ -29,7 +29,7 @@ use verify::{run_verify, VerifyOptions};
 #[command(
     name = "vcopy",
     author = "Sami Lehtinen",
-    version = "0.4.0",
+    version = "0.4.1",
     about = "Browseable zero-link backup tool with history",
     long_about = "vcopy creates directly browseable, uncompressed filesystem mirrors on external drives and non-snapshotting filesystems (exFAT, FAT32, NTFS, ext4, APFS) while preserving a full historical change record in .version-history/.",
     subcommand_precedence_over_arg = true
@@ -161,6 +161,10 @@ struct Cli {
     /// Perform a trial run without making any filesystem modifications
     #[arg(long = "dry-run", global = true)]
     dry_run: bool,
+
+    /// Compare source files by CRC32 checksum even when size and exact mtime match (slower; reads all source files)
+    #[arg(long = "checksum", alias = "crc32", global = true)]
+    checksum: bool,
 
     /// Print detailed information about copied, modified, and deleted files
     #[arg(short = 'v', long = "verbose", global = true)]
@@ -481,6 +485,7 @@ fn execute() -> Result<(), String> {
     let flatten = cli.flat || cfg.as_ref().and_then(|c| c.flatten).unwrap_or(false);
     let flat_date = cli.flat_date || cfg.as_ref().and_then(|c| c.flat_date).unwrap_or(false);
     let dry_run = cli.dry_run || cfg.as_ref().and_then(|c| c.dry_run).unwrap_or(false);
+    let checksum = cli.checksum || cfg.as_ref().and_then(|c| c.checksum).unwrap_or(false);
     let verbose = cli.verbose || cfg.as_ref().and_then(|c| c.verbose).unwrap_or(false);
     let preserve_permissions = cli.preserve_permissions
         || cfg
@@ -560,6 +565,7 @@ fn execute() -> Result<(), String> {
         flatten,
         flat_date,
         dry_run,
+        checksum,
         verbose,
         preserve_permissions,
         force,

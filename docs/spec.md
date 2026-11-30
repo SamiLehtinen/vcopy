@@ -1,6 +1,6 @@
 # Engineering Specification: `vcopy`
 
-**Version:** 0.4.0  
+**Version:** 0.4.1  
 **Author:** Sami Lehtinen  
 **License:** 0BSD  
 
@@ -18,9 +18,9 @@
 
 * **Zero Links:** Never creates or follows hardlinks, symlinks, or block reflinks. Safely works across external USB drives, FAT32, exFAT, network shares, and filesystems without link support.
 * **Directly Browseable Destination:** Files in the destination mirror root are always raw, uncompressed files accessible by standard OS file managers (Windows Explorer, macOS Finder, Linux file managers) without proprietary extractors.
-* **Nanosecond Timestamps & CRC32 Integrity:** Overcomes exFAT/FAT32 2-second timestamp drift by persisting exact nanosecond modification timestamps (`mtime_ns`) and SIMD-accelerated CRC32 checksums in metadata manifests (`baseline.json`, `manifest.json`, and `.version-history.manifest.jsonl`).
+* **Nanosecond Timestamps & CRC32 Integrity:** Overcomes exFAT/FAT32 2-second timestamp drift by persisting exact source nanosecond modification timestamps (`mtime_ns`) and SIMD-accelerated CRC32 checksums in metadata manifests (`baseline.json`, `manifest.json`, and `.version-history.manifest.jsonl`). By default, incremental `sync` is metadata-first: files with exact matching `(size, mtime_ns)` reuse their recorded `crc32` without re-reading disk, files whose `mtime_ns` drifted within 2 seconds fall back to an uncached CRC32 check, and new/modified files stream their CRC32 on the fly during `copy_atomic_with_crc32`. Passing `--checksum` (alias `--crc32`) forces full source CRC32 comparison on every file. One-shot CRC32 reads (`verify`, `--dry-run`, initial destination ingestion, and unchanged `--checksum`/slip scans) apply platform cache hints for `>= 1 MiB` files (Linux `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; macOS `fcntl(F_NOCACHE, 1)` + `F_RDAHEAD`; Windows `FILE_FLAG_SEQUENTIAL_SCAN`).
 * **Cross-Platform Permission Preservation (`-p / --preserve-permissions`):** Optional tracking of Unix file mode permissions and Windows/DOS readonly attributes. Persisted in snapshot manifests and restored on compatible platforms without encumbering non-POSIX filesystems.
-* **Atomic Staging Writes & 3-Tier Streaming Cache Management:** All file copies and manifest writes use temporary staging files (`.<file>.tmp.<pid>.<counter>`) and atomic renames to prevent partial corruption from power failures or abrupt termination. File copies stream explicitly in userspace (never relying on `copy_file_range` reflinks) across three size tiers: (1) `< 1 MiB` uses a synchronous `64 KiB` stack buffer with zero heap allocations or threads; (2) `1 MiB .. 2 MiB` uses a synchronous `1 MiB` heap buffer; (3) `>= 2 MiB` uses a decoupled persistent single-writer `3 × 1 MiB` reusable heap ring-buffer pipeline (`src/copy_pipeline.rs`, serialized behind `OnceLock<Mutex<Option<CopyPipeline<File>>>>` to prevent HDD/USB/SMR multi-stream seek thrashing and allow concurrent reading and writing). Tiers 2 and 3 apply best-effort preallocation and platform cache hints (on Linux: `POSIX_FADV_SEQUENTIAL`, `POSIX_FADV_NOREUSE`, `fallocate(2)`, and a 1 MiB rolling `POSIX_FADV_DONTNEED` window; on Windows: `FILE_FLAG_SEQUENTIAL_SCAN` and `set_len`) to prevent dirty-page flush stalls.
+* **Atomic Staging Writes & 3-Tier Streaming Cache Management:** All file copies and manifest writes use temporary staging files (`.<file>.tmp.<pid>.<counter>`) and atomic renames to prevent partial corruption from power failures or abrupt termination. File copies stream explicitly in userspace (never relying on `copy_file_range` reflinks) across three size tiers: (1) `< 1 MiB` uses a synchronous `64 KiB` stack buffer with zero heap allocations or threads; (2) `1 MiB .. 2 MiB` uses a synchronous `1 MiB` heap buffer; (3) `>= 2 MiB` uses a decoupled persistent single-writer `3 × 1 MiB` reusable heap ring-buffer pipeline (`src/copy_pipeline.rs`, serialized behind `OnceLock<Mutex<Option<CopyPipeline<File>>>>` to prevent HDD/USB/SMR multi-stream seek thrashing and allow concurrent reading and writing). Tiers 2 and 3 apply best-effort preallocation and platform cache hints (on Linux: `POSIX_FADV_SEQUENTIAL`, `POSIX_FADV_NOREUSE`, `fallocate(2)`, and a 1 MiB rolling `POSIX_FADV_DONTNEED` window; on macOS: `fcntl(F_NOCACHE, 1)` and `F_RDAHEAD` on readers; on Windows: `FILE_FLAG_SEQUENTIAL_SCAN` and `set_len`) to prevent dirty-page flush stalls.
 * **Strict Path, Purge & Safety Circuit Breakers:**
   * **100% Deletion Wipeout Prevention:** Sync operations that would result in deleting 100% of files in a populated destination (e.g. empty or detached source) are blocked by an automatic circuit breaker unless `--allow-empty-source` or `--force` is specified.
   * **Missing / Unmounted Source Check:** Verifies source path existence prior to execution to prevent accidental wipeout from unmounted volumes unless overridden with `--allow-missing-source` or `--force`.
@@ -292,6 +292,7 @@ Options:
       --keep-yearly <N>          Yearly retention count (default: 1) (alias: --yearly)
   -0, --no-defaults              Default unspecified --keep-* retention buckets to 0 (aliases: --zero-defaults, --no-keep-defaults)
       --dry-run                  Simulate actions without writing or deleting files
+      --checksum                 Compare source files by CRC32 checksum even when size and exact mtime match (alias: --crc32)
   -v, --verbose                  Enable detailed execution logging
       --manual                   Display the comprehensive user manual in plain text / ASCII man-page format
       --manual-markdown          Display the comprehensive user manual in Markdown format
@@ -337,6 +338,7 @@ flatten = true
 preserve-permissions = true
 verbose = false
 dry-run = false
+checksum = false
 max-versions = 10
 keep-hourly = 24
 keep-daily = 7

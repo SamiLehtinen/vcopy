@@ -139,6 +139,7 @@ impl<W: PipelineSink> CopyPipeline<W> {
         self.free_pool.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn copy_file<R: PipelineSource + ?Sized>(
         &mut self,
         reader: &mut R,
@@ -146,6 +147,17 @@ impl<W: PipelineSink> CopyPipeline<W> {
         src_size: u64,
         preallocated: bool,
     ) -> io::Result<(W, u64)> {
+        self.copy_file_with_crc32(reader, dst, src_size, preallocated)
+            .map(|(w, n, _)| (w, n))
+    }
+
+    pub(crate) fn copy_file_with_crc32<R: PipelineSource + ?Sized>(
+        &mut self,
+        reader: &mut R,
+        dst: W,
+        src_size: u64,
+        preallocated: bool,
+    ) -> io::Result<(W, u64, u32)> {
         if self.dead {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -187,6 +199,7 @@ impl<W: PipelineSink> CopyPipeline<W> {
 
         let mut read_err: Option<io::Error> = None;
         let mut read_total: u64 = 0;
+        let mut hasher = crc32fast::Hasher::new();
         #[cfg(target_os = "linux")]
         let mut read_dropped: u64 = 0;
 
@@ -221,6 +234,7 @@ impl<W: PipelineSink> CopyPipeline<W> {
                     break;
                 }
                 Ok(n) => {
+                    hasher.update(&buf[..n]);
                     read_total += n as u64;
                     #[cfg(target_os = "linux")]
                     while read_total - read_dropped >= FADVISE_WINDOW_BYTES {
@@ -289,7 +303,7 @@ impl<W: PipelineSink> CopyPipeline<W> {
             return Err(err);
         }
 
-        write_res
+        write_res.map(|(w, n)| (w, n, hasher.finalize()))
     }
 }
 

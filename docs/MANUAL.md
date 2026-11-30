@@ -240,6 +240,7 @@ vcopy prune -n 5 --dry-run -v /mnt/usb/backup
 | `--allow-empty-source` | | Flag | `false` | Allow empty source without tripping the 100% deletion safety circuit breaker. |
 | `--allow-missing-source` | | Flag | `false` | Allow missing source paths without aborting the backup run. |
 | `--dry-run` | | Flag | `false` | Simulate execution and display planned operations without writing to disk. |
+| `--checksum` | | Flag | `false` | Compare source files by CRC32 checksum even when size and exact `mtime_ns` match (slower; reads all source files). *(Alias: `--crc32`)* |
 | `--quick` | | Flag | `false` | In verify / check mode, perform quick checks using size/mtime (with 2-second FAT/exFAT tolerance), skipping full file CRC32 recalculation. |
 | `--verbose` | `-v` | Flag | `false` | Enable detailed output listing every copied, modified, or deleted file. |
 | `--manual` | | Flag | | Print this complete user manual in ASCII / man-page format. *(Alias: `--man`)* |
@@ -323,9 +324,9 @@ All files (live files, disambiguated sources, and numbered versions) reside in a
 2. **Directly Browseable Uncompressed Files**:
    Live mirror files and historical versions are stored as standard, uncompressed files readable by any file explorer or utility without special tools.
 3. **Atomic Staging Writes & 3-Tier Streaming Cache Management**:
-   All files and metadata manifests are written to temporary staging files (`.<file>.tmp.<pid>.<id>`) and renamed into place atomically to protect against power loss or mid-process termination. File copies stream explicitly in userspace (`64 KiB` stack buffer for `< 1 MiB`, synchronous `1 MiB` heap buffer for `1-2 MiB`, and a decoupled persistent single-writer `3 x 1 MiB` ring-buffer pipeline for `>= 2 MiB`) with best-effort preallocation and platform cache hints (Linux `fallocate` + `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; Windows `FILE_FLAG_SEQUENTIAL_SCAN` + `set_len`) to avoid dirty-page flush stalls.
+   All files and metadata manifests are written to temporary staging files (`.<file>.tmp.<pid>.<id>`) and renamed into place atomically to protect against power loss or mid-process termination. File copies stream explicitly in userspace (`64 KiB` stack buffer for `< 1 MiB`, synchronous `1 MiB` heap buffer for `1-2 MiB`, and a decoupled persistent single-writer `3 x 1 MiB` ring-buffer pipeline for `>= 2 MiB`) with best-effort preallocation and platform cache hints (Linux `fallocate` + `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; macOS `fcntl(F_NOCACHE)`/`F_RDAHEAD`; Windows `FILE_FLAG_SEQUENTIAL_SCAN` + `set_len`) to avoid dirty-page flush stalls.
 4. **Nanosecond Timestamps & SIMD CRC32**:
-   FAT32 and exFAT store timestamps with 2-second resolution drift. `vcopy` calculates exact nanosecond modification times and fast SIMD-accelerated CRC32 hashes stored in `manifest.json` to prevent unnecessary recopying.
+   Incremental `sync` is metadata-first by default: files matching `(size, exact mtime_ns)` in `baseline.json` are skipped without re-reading disk, new/modified files stream SIMD CRC32 on the fly while copying, and files with a `<= 2`-second FAT32/exFAT timestamp drift fall back to an uncached CRC32 check. Pass `--checksum` to force full source CRC32 hashing. One-shot CRC32 reads (`verify`, `--dry-run`, and unchanged scans) use platform cache hints (Linux `POSIX_FADV_DONTNEED`, macOS `F_NOCACHE`, Windows `FILE_FLAG_SEQUENTIAL_SCAN`).
 5. **Reverse-Delta Pruning Consolidation**:
    When intermediate snapshots are pruned, displaced files needed by surviving older snapshots are automatically consolidated and migrated into the preceding kept snapshot before deletion. No restore point is ever broken.
 6. **Advisory Locking with PID Fallback**:

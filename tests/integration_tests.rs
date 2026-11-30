@@ -2361,3 +2361,121 @@ fn test_large_and_mixed_tier_end_to_end_backup_and_verify() {
         .unwrap();
     assert!(verify.success());
 }
+
+#[test]
+fn test_metadata_first_default_and_checksum_flag() {
+    let ctx = TestContext::new("metadata_first_checksum");
+    let src_file = ctx.src.join("secret.bin");
+    ctx.write_src_file("secret.bin", b"AAAA_original_16");
+    let orig_mtime = fs::metadata(&src_file).unwrap().modified().unwrap();
+
+    // 1. Initial sync copies file and streams CRC32 into baseline.json
+    let st1 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st1.success());
+    assert_eq!(
+        fs::read(ctx.dst.join("secret.bin")).unwrap(),
+        b"AAAA_original_16"
+    );
+
+    // Verify passes (proving CRC32 was recorded on-the-fly during copy_atomic)
+    let verify1 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg("verify")
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(verify1.success());
+
+    // 2. Same-size, exact-same-mtime silent in-place edit:
+    //    Default metadata-first sync should NOT re-read or copy it.
+    fs::write(&src_file, b"BBBB_modified_16").unwrap();
+    let f = fs::File::options().write(true).open(&src_file).unwrap();
+    f.set_times(fs::FileTimes::new().set_modified(orig_mtime))
+        .unwrap();
+    drop(f);
+
+    let st2 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st2.success());
+    // Destination should still have original bytes (no snapshot created)
+    assert_eq!(
+        fs::read(ctx.dst.join("secret.bin")).unwrap(),
+        b"AAAA_original_16"
+    );
+
+    // 3. Running with --checksum MUST detect the silent same-size, same-mtime edit
+    let st3 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg("--checksum")
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st3.success());
+    assert_eq!(
+        fs::read(ctx.dst.join("secret.bin")).unwrap(),
+        b"BBBB_modified_16"
+    );
+
+    // 4. 2-second FAT/exFAT slip window:
+    //    Shift mtime by +1s without changing content -> should fall back to CRC32 and NOT copy
+    let shifted_mtime = orig_mtime + Duration::from_secs(1);
+    let f2 = fs::File::options().write(true).open(&src_file).unwrap();
+    f2.set_times(fs::FileTimes::new().set_modified(shifted_mtime))
+        .unwrap();
+    drop(f2);
+
+    let snaps_before: Vec<_> = fs::read_dir(ctx.dst.join(".version-history"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .collect();
+
+    let st4 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st4.success());
+
+    let snaps_after: Vec<_> = fs::read_dir(ctx.dst.join(".version-history"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .collect();
+    assert_eq!(
+        snaps_before.len(),
+        snaps_after.len(),
+        "1s mtime drift with identical content must not create a new snapshot"
+    );
+
+    // 5. Shift mtime by +1s AND change content (same size) -> must detect via CRC32 and copy
+    fs::write(&src_file, b"CCCC_changed__16").unwrap();
+    let f3 = fs::File::options().write(true).open(&src_file).unwrap();
+    f3.set_times(fs::FileTimes::new().set_modified(shifted_mtime))
+        .unwrap();
+    drop(f3);
+
+    let st5 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st5.success());
+    assert_eq!(
+        fs::read(ctx.dst.join("secret.bin")).unwrap(),
+        b"CCCC_changed__16"
+    );
+
+    let verify2 = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg("verify")
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(verify2.success());
+}

@@ -299,6 +299,15 @@ pub struct ConfigFile {
 
     #[serde(
         default,
+        alias = "checksum",
+        alias = "crc32",
+        alias = "--checksum",
+        alias = "--crc32"
+    )]
+    pub checksum: Option<bool>,
+
+    #[serde(
+        default,
         alias = "command",
         alias = "action",
         alias = "subcommand",
@@ -468,6 +477,8 @@ const CONFIG_OPTION_CANDIDATES: &[&str] = &[
     "filter",
     "path-filter",
     "quick",
+    "checksum",
+    "crc32",
     "command",
 ];
 
@@ -688,6 +699,24 @@ pub fn parse_cli_or_keyval_config(content: &str) -> Result<ConfigFile, String> {
                     cfg.dry_run = Some(raw_tokens[i] == "true");
                 } else {
                     cfg.dry_run = Some(true);
+                }
+            }
+            "checksum" | "crc32" => {
+                if let Some(v) = inline_val {
+                    cfg.checksum = Some(v.parse::<bool>().unwrap_or(true));
+                } else if i + 1 < raw_tokens.len()
+                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
+                {
+                    i += 1;
+                    cfg.checksum = Some(raw_tokens[i] == "true");
+                } else if i + 2 < raw_tokens.len()
+                    && raw_tokens[i + 1] == "="
+                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
+                {
+                    i += 2;
+                    cfg.checksum = Some(raw_tokens[i] == "true");
+                } else {
+                    cfg.checksum = Some(true);
                 }
             }
             "verbose" | "v" => {
