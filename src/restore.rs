@@ -6,15 +6,43 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use walkdir::WalkDir;
 
+use crate::history::is_snapshot_metadata_path;
 use crate::history::{
     is_flat_repo, list_snapshots, load_baseline, load_flat_manifest, load_manifest, SnapshotInfo,
 };
 use crate::models::{FileState, FlatManifest};
 use crate::util::{
-    apply_file_permissions, compute_file_crc32, copy_atomic, get_file_metadata,
-    is_reserved_flat_name, is_safe_flat_filename, is_safe_relative_path, mtime_ns_to_system_time,
-    set_file_mtime, validate_restore_paths,
+    apply_file_permissions, compute_file_crc32, copy_atomic, copy_atomic_with_crc32,
+    file_matches_state, get_file_metadata, is_reserved_flat_name, is_safe_flat_filename,
+    is_safe_relative_path, mtime_ns_to_system_time, set_file_mtime, validate_restore_paths,
+    validate_time_target,
 };
+
+/// A recorded point (snapshot or live baseline) is "at or before" the requested target when
+/// its name sorts at or before it, or when the target is a prefix of it (e.g. "2026-11-09").
+fn point_matches(name: &str, target: &str) -> bool {
+    name <= target || name.starts_with(target)
+}
+
+fn finish_restore(restored: usize, failures: &[String], verbose: bool) -> io::Result<()> {
+    if verbose {
+        println!("Restore complete: {} files restored.", restored);
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    for f in failures {
+        eprintln!("  [FAILED] {}", f);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "Restore integrity error: {} file(s) could not be restored ({} restored successfully).",
+            failures.len(),
+            restored
+        ),
+    ))
+}
 
 static RESTORE_COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -65,14 +93,14 @@ pub fn matches_restore_filter(rel_path: &str, filter: &str) -> bool {
 }
 
 pub fn run_restore(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io::Result<()> {
+    let target_time_str = opts.target_time.as_deref().unwrap_or("latest");
+    validate_time_target(target_time_str)?;
     validate_restore_paths(dest, target_out, opts.force || opts.allow_existing)?;
     fs::create_dir_all(target_out)?;
 
     if is_flat_repo(dest) {
         return run_restore_flat(opts, dest, target_out);
     }
-
-    let target_time_str = opts.target_time.as_deref().unwrap_or("latest");
 
     if target_time_str == "latest" {
         return restore_latest(
@@ -86,16 +114,13 @@ pub fn run_restore(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io:
 
     let snapshots = list_snapshots(dest)?;
 
-    // If target_time matches the current live baseline snapshot timestamp (and is newer than archived snapshots)
+    // The live baseline is the newest recorded point. If it is at or before the target
+    // (including any target after the newest run), the live state is the answer.
     if let Some(baseline) = load_baseline(dest) {
         let is_newer_than_history = snapshots
             .last()
             .is_none_or(|last| baseline.snapshot_name.as_str() > last.name.as_str());
-        let matches_baseline = target_time_str == baseline.snapshot_name.as_str()
-            || (baseline.snapshot_name.starts_with(target_time_str)
-                && !snapshots
-                    .iter()
-                    .any(|s| s.name.starts_with(target_time_str)));
+        let matches_baseline = point_matches(&baseline.snapshot_name, target_time_str);
         if !baseline.snapshot_name.is_empty() && is_newer_than_history && matches_baseline {
             return restore_latest(
                 dest,
@@ -116,7 +141,7 @@ pub fn run_restore(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io:
 
     let chosen_idx = snapshots
         .iter()
-        .rposition(|s| s.name.as_str() <= target_time_str || s.name.starts_with(target_time_str));
+        .rposition(|s| point_matches(&s.name, target_time_str));
 
     let chosen_idx = match chosen_idx {
         Some(idx) => idx,
@@ -139,6 +164,7 @@ pub fn run_restore(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io:
     let manifest = load_manifest(&chosen_snapshot.path)?;
     let pid = process::id();
     let mut restored_count = 0usize;
+    let mut failures: Vec<String> = Vec::new();
 
     for state in &manifest.state {
         if !is_safe_relative_path(&state.path) {
@@ -204,22 +230,37 @@ pub fn run_restore(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io:
                 }
             }
             None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "Restore integrity error: could not locate backing file for '{}' in snapshot {}",
-                        state.path, chosen_snapshot.name
-                    ),
+                failures.push(format!(
+                    "{}: could not locate a backing file matching snapshot {}",
+                    state.path, chosen_snapshot.name
                 ));
             }
         }
     }
 
-    if opts.verbose {
-        println!("Restore complete: {} files restored.", restored_count);
-    }
+    finish_restore(restored_count, &failures, opts.verbose)
+}
 
-    Ok(())
+/// Copies `src` to `out_file` and checks the copied bytes against `state`. Returns
+/// `Ok(false)` (and removes the output) if the content does not match the record.
+fn restore_checked_copy(
+    src: &Path,
+    out_file: &Path,
+    state: &FileState,
+    pid: u32,
+    preserve_permissions: bool,
+) -> io::Result<bool> {
+    let counter = RESTORE_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (bytes, crc) = copy_atomic_with_crc32(src, out_file, pid, counter)?;
+    if bytes != state.size || state.crc32.is_some_and(|c| c != crc) {
+        let _ = fs::remove_file(out_file);
+        return Ok(false);
+    }
+    let _ = set_file_mtime(out_file, mtime_ns_to_system_time(state.mtime_ns));
+    if preserve_permissions {
+        let _ = apply_file_permissions(out_file, state.mode, state.readonly);
+    }
+    Ok(true)
 }
 
 fn restore_latest(
@@ -231,15 +272,44 @@ fn restore_latest(
 ) -> io::Result<()> {
     let hist_dir = dest.join(".version-history");
     let baseline = load_baseline(dest);
-    let baseline_state_map = baseline.as_ref().map(|b| {
-        b.state
-            .iter()
-            .map(|st| (st.path.as_str(), st))
-            .collect::<std::collections::HashMap<_, _>>()
-    });
-
     let pid = process::id();
     let mut count = 0usize;
+
+    // With a baseline, restore exactly the recorded live state and check every copied file
+    // against its recorded size/CRC32, so missing or corrupted mirror files are reported
+    // instead of being silently skipped or restored as-is.
+    if let Some(ref b) = baseline {
+        let mut failures: Vec<String> = Vec::new();
+        for st in &b.state {
+            if !is_safe_relative_path(&st.path) {
+                continue;
+            }
+            if let Some(filt) = filter {
+                if !matches_restore_filter(&st.path, filt) {
+                    continue;
+                }
+            }
+            let live = dest.join(&st.path);
+            let is_file = fs::symlink_metadata(&live).is_ok_and(|m| m.file_type().is_file());
+            if !is_file {
+                failures.push(format!("{}: missing from the live mirror", st.path));
+                continue;
+            }
+            let out_file = target_out.join(&st.path);
+            if restore_checked_copy(&live, &out_file, st, pid, preserve_permissions)? {
+                count += 1;
+                if verbose {
+                    println!("Restored latest: {}", st.path);
+                }
+            } else {
+                failures.push(format!(
+                    "{}: live mirror copy does not match recorded size/CRC32 (corrupted or modified)",
+                    st.path
+                ));
+            }
+        }
+        return finish_restore(count, &failures, verbose);
+    }
 
     for entry in WalkDir::new(dest).min_depth(1).into_iter().flatten() {
         let path = entry.path();
@@ -260,17 +330,7 @@ fn restore_latest(
                 let out_file = target_out.join(rel);
                 let counter = RESTORE_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                 copy_atomic(path, &out_file, pid, counter)?;
-
-                let baseline_entry = baseline_state_map
-                    .as_ref()
-                    .and_then(|map| map.get(rel_str.as_str()).copied());
-
-                if let Some(st) = baseline_entry {
-                    let _ = set_file_mtime(&out_file, mtime_ns_to_system_time(st.mtime_ns));
-                    if preserve_permissions {
-                        let _ = apply_file_permissions(&out_file, st.mode, st.readonly);
-                    }
-                } else if let Ok((_, _, mtime)) = get_file_metadata(path) {
+                if let Ok((_, _, mtime)) = get_file_metadata(path) {
                     let _ = set_file_mtime(&out_file, mtime);
                 }
 
@@ -302,13 +362,15 @@ fn run_restore_flat(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io
     })?;
 
     let target_time_str = opts.target_time.as_deref().unwrap_or("latest");
+    let baseline_name = flat_manifest.baseline.snapshot_name.as_str();
+    let baseline_is_newest = !baseline_name.is_empty()
+        && flat_manifest
+            .snapshots
+            .iter()
+            .all(|s| baseline_name > s.snapshot_name.as_str());
 
     if target_time_str == "latest"
-        || target_time_str == flat_manifest.baseline.snapshot_name.as_str()
-        || flat_manifest
-            .baseline
-            .snapshot_name
-            .starts_with(target_time_str)
+        || (baseline_is_newest && point_matches(baseline_name, target_time_str))
     {
         return restore_flat_manifest(
             &flat_manifest.baseline.state,
@@ -321,9 +383,10 @@ fn run_restore_flat(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io
     }
 
     // Find snapshot at or prior to target_time_str (supporting prefix match like "2026-11-09")
-    let chosen_idx = flat_manifest.snapshots.iter().rposition(|s| {
-        s.snapshot_name.as_str() <= target_time_str || s.snapshot_name.starts_with(target_time_str)
-    });
+    let chosen_idx = flat_manifest
+        .snapshots
+        .iter()
+        .rposition(|s| point_matches(&s.snapshot_name, target_time_str));
 
     let chosen_idx = match chosen_idx {
         Some(idx) => idx,
@@ -366,6 +429,7 @@ fn restore_flat_manifest(
 ) -> io::Result<()> {
     let pid = process::id();
     let mut restored_count = 0usize;
+    let mut failures: Vec<String> = Vec::new();
 
     for state in states {
         if !is_safe_relative_path(&state.path) {
@@ -450,36 +514,15 @@ fn restore_flat_manifest(
                 }
             }
             None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "Restore integrity error: could not locate backing file for '{}'",
-                        state.path
-                    ),
+                failures.push(format!(
+                    "{}: could not locate a backing file matching the recorded size/CRC32",
+                    state.path
                 ));
             }
         }
     }
 
-    if opts.verbose {
-        println!("Flat restore complete: {} files restored.", restored_count);
-    }
-
-    Ok(())
-}
-
-fn file_matches_state(path: &Path, state: &FileState) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.len() != state.size {
-        return false;
-    }
-    if let Some(expected_crc) = state.crc32 {
-        compute_file_crc32(path).ok() == Some(expected_crc)
-    } else {
-        true
-    }
+    finish_restore(restored_count, &failures, opts.verbose)
 }
 
 fn scan_recover_file(
@@ -524,11 +567,11 @@ fn scan_recover_hierarchical_file(
         for entry in WalkDir::new(&snap.path).min_depth(1).into_iter().flatten() {
             if entry.file_type().is_file() {
                 let p = entry.path();
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy())
+                let rel = p
+                    .strip_prefix(&snap.path)
+                    .map(crate::util::normalize_rel_path)
                     .unwrap_or_default();
-                if name == "manifest.json" || name.ends_with(".deleted") {
+                if is_snapshot_metadata_path(&snap.path, &rel) {
                     continue;
                 }
                 if let Ok(meta) = p.metadata() {

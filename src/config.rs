@@ -358,6 +358,58 @@ impl ConfigFile {
     }
 }
 
+fn parse_bool_word(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parses a boolean option. Forms accepted:
+/// - bare flag (`--force`, `force`) => true
+/// - explicit `key = <bool>` => strictly parsed (true/false/yes/no/on/off/1/0); anything
+///   else is an error instead of silently meaning `true`
+/// - `--force true|false` (space separated; only true/false so paths are never swallowed)
+fn take_bool(
+    tokens: &[String],
+    i: &mut usize,
+    inline: Option<&str>,
+    key: &str,
+) -> Result<bool, String> {
+    let invalid = |v: &str| {
+        format!(
+            "Invalid boolean value '{}' for configuration option '{}' (use true or false)",
+            v, key
+        )
+    };
+    if let Some(v) = inline {
+        return parse_bool_word(v).ok_or_else(|| invalid(v));
+    }
+    if *i + 1 < tokens.len() && tokens[*i + 1] == "=" {
+        let Some(v) = tokens.get(*i + 2) else {
+            return Err(format!("Missing value for configuration option '{}'", key));
+        };
+        let b = parse_bool_word(v).ok_or_else(|| invalid(v))?;
+        *i += 2;
+        return Ok(b);
+    }
+    if let Some(next) = tokens.get(*i + 1) {
+        match next.to_ascii_lowercase().as_str() {
+            "true" => {
+                *i += 1;
+                return Ok(true);
+            }
+            "false" => {
+                *i += 1;
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 /// Tokenize string taking shell-style quotes ("..." and '...') and # comments into account
 fn tokenize_config(content: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -395,7 +447,10 @@ fn tokenize_config(content: &str) -> Vec<String> {
                 }
             } else if c == '"' || c == '\'' {
                 in_quote = Some(c);
-            } else if c == '#' || (c == '/' && chars.peek() == Some(&'/')) || c == ';' {
+            } else if (c == '#' || c == ';') && cur.is_empty() {
+                // Inline comments must start a new token ("dest = /a  # note"), so values like
+                // "/backup#1" or "a;b" are kept intact. "//" is only a whole-line comment
+                // (handled above) so UNC-like paths such as "//server/share" survive.
                 break;
             } else if c.is_whitespace() {
                 if !cur.is_empty() {
@@ -403,15 +458,10 @@ fn tokenize_config(content: &str) -> Vec<String> {
                     cur = String::new();
                 }
             } else if c == '='
-                || (c == ':'
-                    && !(cur.len() == 1
-                        && cur
-                            .chars()
-                            .next()
-                            .is_some_and(|ch| ch.is_ascii_alphabetic())
-                        && matches!(chars.peek(), Some('\\') | Some('/'))))
+                || (c == ':' && !cur.is_empty() && chars.peek().is_none_or(|ch| ch.is_whitespace()))
             {
-                // If '=' or ':' is encountered unquoted (excluding Windows drive prefixes like C:\)
+                // Unquoted '=' separates key/value; ':' only does so in "key: value" form, so
+                // paths such as "C:\data" or "/mnt/backup:2026" are not split.
                 if !cur.is_empty() {
                     tokens.push(cur);
                     cur = String::new();
@@ -558,184 +608,34 @@ pub fn parse_cli_or_keyval_config(content: &str) -> Result<ConfigFile, String> {
                 }
             }
             "flatten" | "flat" => {
-                if let Some(v) = inline_val {
-                    cfg.flatten = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.flatten = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.flatten = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.flatten = Some(true);
-                }
+                cfg.flatten = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "flat-date" | "flat_date" | "flat-dates" => {
-                if let Some(v) = inline_val {
-                    cfg.flat_date = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.flat_date = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.flat_date = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.flat_date = Some(true);
-                }
+                cfg.flat_date = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "preserve-permissions" | "preserve_permissions" | "permissions" | "perms" | "p" => {
-                if let Some(v) = inline_val {
-                    cfg.preserve_permissions = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.preserve_permissions = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.preserve_permissions = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.preserve_permissions = Some(true);
-                }
+                cfg.preserve_permissions = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "force" | "F" => {
-                if let Some(v) = inline_val {
-                    cfg.force = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.force = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.force = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.force = Some(true);
-                }
+                cfg.force = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "allow-existing" | "allow_existing" => {
-                if let Some(v) = inline_val {
-                    cfg.allow_existing = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.allow_existing = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.allow_existing = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.allow_existing = Some(true);
-                }
+                cfg.allow_existing = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "allow-empty-source" | "allow_empty_source" => {
-                if let Some(v) = inline_val {
-                    cfg.allow_empty_source = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.allow_empty_source = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.allow_empty_source = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.allow_empty_source = Some(true);
-                }
+                cfg.allow_empty_source = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "allow-missing-source" | "allow_missing_source" => {
-                if let Some(v) = inline_val {
-                    cfg.allow_missing_source = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.allow_missing_source = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.allow_missing_source = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.allow_missing_source = Some(true);
-                }
+                cfg.allow_missing_source = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "dry-run" | "dry_run" => {
-                if let Some(v) = inline_val {
-                    cfg.dry_run = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.dry_run = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.dry_run = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.dry_run = Some(true);
-                }
+                cfg.dry_run = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "checksum" | "crc32" => {
-                if let Some(v) = inline_val {
-                    cfg.checksum = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.checksum = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.checksum = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.checksum = Some(true);
-                }
+                cfg.checksum = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "verbose" | "v" => {
-                if let Some(v) = inline_val {
-                    cfg.verbose = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.verbose = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.verbose = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.verbose = Some(true);
-                }
+                cfg.verbose = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "max-versions" | "max_versions" | "n" => {
                 let v = get_val(&mut i, inline_val)?;
@@ -790,22 +690,7 @@ pub fn parse_cli_or_keyval_config(content: &str) -> Result<ConfigFile, String> {
             | "no-keep-defaults" | "no_keep_defaults" | "0"
                 if norm_key != "0" || tok.starts_with('-') =>
             {
-                if let Some(v) = inline_val {
-                    cfg.no_defaults = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.no_defaults = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.no_defaults = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.no_defaults = Some(true);
-                }
+                cfg.no_defaults = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "target-time" | "target_time" | "time" | "t" | "snapshot" => {
                 let v = get_val(&mut i, inline_val)?;
@@ -820,22 +705,7 @@ pub fn parse_cli_or_keyval_config(content: &str) -> Result<ConfigFile, String> {
                 cfg.include = Some(v);
             }
             "quick" => {
-                if let Some(v) = inline_val {
-                    cfg.quick = Some(v.parse::<bool>().unwrap_or(true));
-                } else if i + 1 < raw_tokens.len()
-                    && (raw_tokens[i + 1] == "true" || raw_tokens[i + 1] == "false")
-                {
-                    i += 1;
-                    cfg.quick = Some(raw_tokens[i] == "true");
-                } else if i + 2 < raw_tokens.len()
-                    && raw_tokens[i + 1] == "="
-                    && (raw_tokens[i + 2] == "true" || raw_tokens[i + 2] == "false")
-                {
-                    i += 2;
-                    cfg.quick = Some(raw_tokens[i] == "true");
-                } else {
-                    cfg.quick = Some(true);
-                }
+                cfg.quick = Some(take_bool(&raw_tokens, &mut i, inline_val, tok)?);
             }
             "command" | "action" | "subcommand" | "mode" => {
                 let v = get_val(&mut i, inline_val)?;

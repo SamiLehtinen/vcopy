@@ -242,8 +242,92 @@ pub fn is_reserved_flat_name(name: &str) -> bool {
         || name == ".vcopy.lock"
         || name == ".vcopy.pid_lock"
         || name.starts_with(".vcopy.")
-        || name.starts_with(".tmp.")
-        || name.contains(".tmp.")
+        // Atomic staging files are always hidden: ".<file>.tmp.<pid>.<id>". Ordinary user
+        // files such as "report.tmp.2026.log" must NOT be treated as reserved, otherwise
+        // flat-mode name allocation can never find a free candidate.
+        || (name.starts_with('.') && name.contains(".tmp."))
+}
+
+/// Returns true if the file at `path` is a regular file whose size (and CRC32 when recorded)
+/// matches `state`.
+pub fn file_matches_state(path: &Path, state: &crate::models::FileState) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != state.size {
+        return false;
+    }
+    match state.crc32 {
+        Some(expected) => compute_file_crc32(path).ok() == Some(expected),
+        None => true,
+    }
+}
+
+/// Validates a `--time` value: `latest`, or a (prefix of a) `YYYY-MM-DD_HHMMSS` timestamp.
+pub fn validate_time_target(target: &str) -> io::Result<()> {
+    if target == "latest" {
+        return Ok(());
+    }
+    const TEMPLATE: &[u8] = b"0000-00-00_000000";
+    let bytes = target.as_bytes();
+    let ok = !bytes.is_empty()
+        && bytes.len() <= TEMPLATE.len()
+        && bytes.iter().zip(TEMPLATE).all(|(c, tpl)| {
+            if *tpl == b'0' {
+                c.is_ascii_digit()
+            } else {
+                c == tpl
+            }
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Invalid --time value '{}': expected 'latest' or a timestamp (or prefix) in YYYY-MM-DD_HHMMSS format, e.g. '2026-11-09' or '2026-11-09_083000'",
+                target
+            ),
+        ))
+    }
+}
+
+/// Refuses to write through a symlinked directory that sits between `root` and `target`
+/// (the zero-links invariant: never follow links inside the backup destination).
+pub fn ensure_no_symlinked_dirs(root: &Path, target: &Path) -> io::Result<()> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Ok(());
+    };
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Safety error: '{}' inside the backup destination is a symbolic link; refusing to follow links in the destination",
+                        cur.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 pub fn is_safe_flat_filename(name: &str) -> bool {
@@ -954,7 +1038,14 @@ pub fn copy_atomic_with_crc32(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let tmp_name = format!(".{}.tmp.{}.{}", orig_name, pid, counter);
+    // Keep the staging name well below the common 255-byte filename limit even for very
+    // long destination names; uniqueness comes from pid + counter.
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        truncate_at_char_boundary(&orig_name, 100),
+        pid,
+        counter
+    );
     let tmp_path = dst.with_file_name(tmp_name);
 
     let src_meta = fs::metadata(src).ok();
@@ -1029,7 +1120,9 @@ pub fn parse_sources(
                 }
                 resolved.push(PathBuf::from(trimmed));
             }
-        } else if pf.contains('*') || pf.contains('?') || pf.contains('[') {
+        } else if (pf.contains('*') || pf.contains('?') || pf.contains('['))
+            && !Path::new(pf).exists()
+        {
             let paths: Vec<PathBuf> = match glob::glob(pf) {
                 Ok(entries) => entries
                     .filter_map(Result::ok)
@@ -1081,7 +1174,9 @@ pub fn parse_sources(
 
     for s in sources_in {
         let s_str = s.to_string_lossy();
-        if s_str.contains('*') || s_str.contains('?') || s_str.contains('[') {
+        // An existing literal path (e.g. "Album [2020]") always wins over glob expansion,
+        // otherwise "[2020]" would be treated as a character class and match other folders.
+        if (s_str.contains('*') || s_str.contains('?') || s_str.contains('[')) && !s.exists() {
             if let Ok(entries) = glob::glob(&s_str) {
                 let mut matched: Vec<PathBuf> = entries.filter_map(Result::ok).collect();
                 matched.sort();

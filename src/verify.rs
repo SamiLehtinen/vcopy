@@ -4,7 +4,8 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 use crate::history::{
-    is_flat_repo, list_snapshots, load_baseline, load_flat_manifest, load_manifest,
+    is_flat_repo, is_snapshot_metadata_path, list_snapshots, load_baseline, load_flat_manifest,
+    load_manifest,
 };
 use crate::models::{FileState, SnapshotManifest};
 use crate::util::{
@@ -35,6 +36,9 @@ pub struct CorruptedFile {
 }
 
 pub fn run_verify(opts: &VerifyOptions, dest: &Path) -> Result<(), String> {
+    if let Some(ref t) = opts.target_time {
+        crate::util::validate_time_target(t).map_err(|e| e.to_string())?;
+    }
     if !dest.exists() {
         return Err(format!(
             "Destination directory '{}' does not exist.",
@@ -206,10 +210,16 @@ fn state_matches_next(s: &FileState, next_manifest: Option<&SnapshotManifest>) -
         return false;
     };
     next.state.iter().any(|ns| {
-        ns.path == s.path
-            && ns.size == s.size
-            && ns.mtime_ns == s.mtime_ns
-            && (ns.crc32.is_none() || s.crc32.is_none() || ns.crc32 == s.crc32)
+        if ns.path != s.path || ns.size != s.size {
+            return false;
+        }
+        match (ns.crc32, s.crc32) {
+            // Sync treats identical content within the 2-second FAT/exFAT slip window as
+            // unchanged (not displaced) while recording the new mtime, so identical CRC32
+            // means the file still lives in a later snapshot or the live mirror.
+            (Some(a), Some(b)) => a == b,
+            _ => ns.mtime_ns == s.mtime_ns,
+        }
     })
 }
 
@@ -334,9 +344,13 @@ fn verify_standard(
                     if entry.file_type().is_file() {
                         if let Ok(rel) = entry.path().strip_prefix(&snap.path) {
                             let rel_str = normalize_rel_path(rel);
-                            if rel_str == "manifest.json"
-                                || rel_str.starts_with(".manifest.json.tmp.")
-                                || rel_str.ends_with(".deleted")
+                            if is_snapshot_metadata_path(&snap.path, &rel_str) {
+                                continue;
+                            }
+                            // Zero-byte deletion markers are expected metadata.
+                            if rel_str.ends_with(".deleted")
+                                && !expected_snap_files.contains(&rel_str)
+                                && entry.metadata().map(|m| m.len() == 0).unwrap_or(false)
                             {
                                 continue;
                             }
@@ -353,7 +367,10 @@ fn verify_standard(
             }
         } else {
             result.corrupted.push(CorruptedFile {
-                path: format!(".version-history/{}/manifest.json", snap.name),
+                path: format!(
+                    ".version-history/{}/.version-history.manifest.json",
+                    snap.name
+                ),
                 reason: "Manifest missing or unreadable".to_string(),
             });
         }

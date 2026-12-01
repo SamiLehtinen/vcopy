@@ -26,7 +26,7 @@ Syncs `/home/user/documents` into `/mnt/usb/backup`:
 ```bash
 vcopy /home/user/documents /mnt/usb/backup
 ```
-Your current files are immediately browseable in `/mnt/usb/backup/documents/` as regular, uncompressed files. Historical snapshots are archived under `.version-history/`.
+Your current files are immediately browseable directly in `/mnt/usb/backup/` (with a single source, its contents go straight into the destination; multiple sources each get a subfolder) as regular, uncompressed files. Historical snapshots are archived under `.version-history/`.
 
 ---
 
@@ -397,11 +397,11 @@ Ideal for traditional backups where the directory tree is preserved and displace
     ├── .lock                           # Transient advisory lock / PID fallback (removed on completion)
     ├── baseline.json                   # Current live manifest
     ├── 2026-11-09_083000/              # Historical snapshot folder
-    │   ├── manifest.json               # Full manifest for this snapshot
+    │   ├── .version-history.manifest.json # Full manifest for this snapshot
     │   └── documents/
     │       └── report.pdf              # Displaced prior version from 08:30:00
     └── 2026-11-09_090000/              # Historical snapshot folder
-        ├── manifest.json
+        ├── .version-history.manifest.json
         └── documents/
             ├── old_file.txt            # Displaced file
             └── old_file.txt.deleted    # Zero-byte deletion marker
@@ -433,13 +433,13 @@ Ideal when you need all files in a single flat folder (e.g. flat USB drives, pho
 
 * **Zero Links**: Never creates or follows hardlinks, symlinks, or block reflinks. Operates safely across FAT32, exFAT, external USB drives, and cloud-synced folders.
 * **Directly Browseable Destination**: Live mirror files remain raw, uncompressed, and directly readable in any standard OS file manager without proprietary archive extractors.
-* **Atomic Staging Writes & 3-Tier Streaming Cache Management**: Writes all file copies and manifests through temporary files (`.<file>.tmp.<pid>.<id>`) and atomically renames them into place to prevent partial-file corruption upon interruption. Metadata manifests (`baseline.json`, `manifest.json`, `.version-history.manifest.jsonl`) get a best-effort `sync_all()` before rename, whereas copied data files and parent directories are intentionally not `fsync`ed, for throughput on external/USB drives. This relies on atomic rename and OS page-cache writeback, so abrupt power loss before the OS flushes can leave recently copied files incomplete; run `vcopy verify` after an unclean shutdown. Streams file payloads explicitly in userspace (no `copy_file_range` reflinks) across three tiers: a `64 KiB` stack buffer for small files (`< 1 MiB`), a synchronous `1 MiB` heap buffer (`1–2 MiB`), and a decoupled persistent single-writer `3 × 1 MiB` ring-buffer pipeline (`>= 2 MiB`, serialized to avoid multi-stream seek thrashing) with best-effort preallocation and platform cache hints (Linux `fallocate` + `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; macOS `fcntl(F_NOCACHE)`/`F_RDAHEAD`; Windows `FILE_FLAG_SEQUENTIAL_SCAN` + `set_len`).
+* **Atomic Staging Writes & 3-Tier Streaming Cache Management**: Writes all file copies and manifests through temporary files (`.<file>.tmp.<pid>.<id>`) and atomically renames them into place to prevent partial-file corruption upon interruption. Metadata manifests (`baseline.json`, per-snapshot `.version-history.manifest.json`, `.version-history.manifest.jsonl`) are `fsync`ed before rename (errors abort the run; filesystems without fsync support are tolerated), whereas copied data files and parent directories are intentionally not `fsync`ed, for throughput on external/USB drives. This relies on atomic rename and OS page-cache writeback, so abrupt power loss before the OS flushes can leave recently copied files incomplete; run `vcopy verify` after an unclean shutdown. Streams file payloads explicitly in userspace (no `copy_file_range` reflinks) across three tiers: a `64 KiB` stack buffer for small files (`< 1 MiB`), a synchronous `1 MiB` heap buffer (`1–2 MiB`), and a decoupled persistent single-writer `3 × 1 MiB` ring-buffer pipeline (`>= 2 MiB`, serialized to avoid multi-stream seek thrashing) with best-effort preallocation and platform cache hints (Linux `fallocate` + `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; macOS `fcntl(F_NOCACHE)`/`F_RDAHEAD`; Windows `FILE_FLAG_SEQUENTIAL_SCAN` + `set_len`).
 * **Nanosecond Timestamps & SIMD CRC32**: Uses fast metadata-first incremental sync by default (comparing `size` and exact source `mtime_ns` against `baseline.json` without re-reading unchanged files), streams SIMD CRC32 hashes on the fly as new/modified files are copied, falls back to CRC32 automatically within the 2-second FAT/exFAT timestamp rounding window, and supports opt-in `--checksum` to force full source CRC32 comparison (with Linux `POSIX_FADV_DONTNEED`, macOS `F_NOCACHE`, and Windows `FILE_FLAG_SEQUENTIAL_SCAN` cache hints on one-shot `verify` and unchanged scans).
 * **Safety Circuit Breakers & Path Guards**:
   * **100% Deletion Wipeout Prevention**: If source path is empty, unmounted, or yields 0 files while the destination contains existing files, `vcopy` refuses to wipe the destination, aborting with a safety error unless explicitly overridden with `--allow-empty-source` or `-F / --force`.
   * **Missing / Unmounted Source Guard**: If any source directory does not exist or has become unavailable (e.g. unmounted network or USB drive), `vcopy` halts before executing destructive file displacements unless `--allow-missing-source` or `-F / --force` is passed.
   * **Protected Directory Guards**: Refuses to sync or restore directly into system root (`/`), core system paths (`/etc`, `/usr`, `/bin`, `C:\Windows`, etc.), user home directory root (`$HOME`, `~`), or populated foreign directories lacking `vcopy` repository metadata unless overridden with `--allow-existing` or `-F / --force`.
-* **Heuristic Orphan Scan Recovery**: If metadata files (`manifest.json`, `baseline.json`, or `.version-history.manifest.jsonl`) are deleted or corrupted, `vcopy` automatically scans disk, reconstructs snapshots from displaced files, `.deleted` markers, and `.v<N>` version numbers, restoring point-in-time recovery capabilities in both hierarchical and flat modes.
+* **Heuristic Orphan Scan Recovery**: If metadata files (per-snapshot `.version-history.manifest.json`, `baseline.json`, or `.version-history.manifest.jsonl`) are deleted or corrupted, `vcopy` automatically scans disk, reconstructs snapshots from displaced files, `.deleted` markers, and `.v<N>` version numbers, restoring point-in-time recovery capabilities in both hierarchical and flat modes.
 * **Safe Pruning (Reverse-Delta Consolidation)**: Pruning intermediate snapshots migrates displaced files needed by surviving older snapshots before deletion, guaranteeing point-in-time restore integrity across GFS retention cycles.
 * **Non-Blocking Resilient Advisory Locking**: Uses advisory locking (`.version-history/.lock` or `.version-history.lock`, removed automatically on completion) to block overlapping concurrent runs, falling back automatically to an atomic PID-file lock on filesystems that do not support POSIX `flock` (e.g. FUSE mounts).
 
@@ -456,7 +456,7 @@ Because `vcopy` writes standard files directly to the target filesystem without 
 
 ## Installation & Pre-Built Binaries
 
-Pre-compiled standalone static binaries for release `v0.4.1` are available on the [GitHub Releases](https://github.com/samilehtinen/vcopy/releases) page:
+Pre-compiled standalone static binaries for release `v0.4.2` are available on the [GitHub Releases](https://github.com/samilehtinen/vcopy/releases) page:
 
 | Platform | Architecture | Target Triple | Binary Name |
 | :--- | :--- | :--- | :--- |

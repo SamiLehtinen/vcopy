@@ -16,9 +16,10 @@ use crate::lock::{acquire_flat_lock, acquire_lock};
 use crate::models::{FileChange, FileState, FlatManifest, RunSummary, SnapshotManifest};
 use crate::util::{
     build_mappings, cleanup_empty_parents, compute_file_crc32, compute_file_crc32_uncached,
-    copy_atomic_with_crc32, get_file_metadata, get_file_permissions, is_reserved_flat_name,
-    is_safe_flat_filename, is_safe_relative_path, normalize_rel_path, parse_version_filename,
-    sanitize_segment, split_stem_ext, validate_sync_paths,
+    copy_atomic_with_crc32, ensure_no_symlinked_dirs, file_matches_state, get_file_metadata,
+    get_file_permissions, is_reserved_flat_name, is_safe_flat_filename, is_safe_relative_path,
+    normalize_rel_path, parse_version_filename, sanitize_segment, split_stem_ext,
+    validate_sync_paths,
 };
 
 static COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -146,6 +147,7 @@ fn run_create_standard(
 
     let mut current_source_paths: HashSet<String> = HashSet::new();
     let mut discovered_files: Vec<DiscoveredFile> = Vec::new();
+    let mut scan_errors: Vec<String> = Vec::new();
 
     for m in &mappings {
         let src_root = Path::new(&m.source_path);
@@ -220,33 +222,38 @@ fn run_create_standard(
             continue;
         }
 
-        for entry in WalkDir::new(src_root)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
+        for entry in WalkDir::new(src_root).into_iter().filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(src_root) {
+                let rel_str = normalize_rel_path(rel);
+                let is_dir = entry.file_type().is_dir();
+                if source_filter.is_excluded(&rel_str, is_dir) {
+                    return false;
                 }
-                if let Ok(rel) = entry.path().strip_prefix(src_root) {
-                    let rel_str = normalize_rel_path(rel);
-                    let is_dir = entry.file_type().is_dir();
-                    if source_filter.is_excluded(&rel_str, is_dir) {
-                        return false;
+                if is_dir {
+                    let sub_ignore = entry.path().join(".vcopyignore");
+                    if sub_ignore.is_file() {
+                        let _ =
+                            source_filter.add_patterns_from_file_with_prefix(&sub_ignore, &rel_str);
                     }
-                    if is_dir {
-                        let sub_ignore = entry.path().join(".vcopyignore");
-                        if sub_ignore.is_file() {
-                            let _ = source_filter
-                                .add_patterns_from_file_with_prefix(&sub_ignore, &rel_str);
-                        }
-                    }
-                    true
-                } else {
-                    true
                 }
-            })
-            .filter_map(|e| e.ok())
-            .filter(|e| e.depth() >= 1)
-        {
+                true
+            } else {
+                true
+            }
+        }) {
+            // Never drop walk errors silently: an unreadable directory would otherwise look
+            // like "all of its files were deleted" and their live copies would be archived.
+            let entry = match entry {
+                Ok(e) if e.depth() >= 1 => e,
+                Ok(_) => continue,
+                Err(err) => {
+                    scan_errors.push(describe_walk_error(&err));
+                    continue;
+                }
+            };
             let path = entry.path();
             if entry.file_type().is_file() {
                 if let Ok(rel) = path.strip_prefix(src_root) {
@@ -310,6 +317,8 @@ fn run_create_standard(
         }
     }
 
+    check_scan_errors(&scan_errors, opts.force)?;
+
     let now_utc = Utc::now();
     let now_local = Local::now();
     let raw_now_name = now_local.format("%Y-%m-%d_%H%M%S").to_string();
@@ -345,6 +354,33 @@ fn run_create_standard(
     let mut changes: Vec<FileChange> = Vec::new();
     let mut summary = RunSummary::default();
 
+    // The manifest of the snapshot directory receiving displaced files is written BEFORE the
+    // first file is moved into it, so an interrupted run leaves a self-describing snapshot.
+    let mut archive = ArchiveWriter {
+        snap_dir: snap_dir.clone(),
+        manifest: if had_prior_state && !opts.dry_run {
+            Some(match prior_manifest {
+                Some(mut pm) => {
+                    pm.snapshot_name = archive_snap_name.clone();
+                    pm
+                }
+                None => SnapshotManifest {
+                    comment: crate::models::default_manifest_comment(),
+                    version: 2,
+                    snapshot_name: archive_snap_name.clone(),
+                    snapshot_timestamp: now_utc,
+                    sources: mappings.clone(),
+                    summary: RunSummary::default(),
+                    excludes: opts.exclude_filter.raw_patterns().to_vec(),
+                    changes: Vec::new(),
+                    state: baseline_map.values().cloned().collect(),
+                },
+            })
+        } else {
+            None
+        },
+    };
+
     // 1. Process deletions first
     for (old_path, old_state) in &baseline_map {
         if !is_safe_relative_path(old_path) {
@@ -365,19 +401,34 @@ fn run_create_standard(
                 let live_file = dest.join(old_path);
                 let hist_file = snap_dir.join(old_path);
                 let deleted_marker = snap_dir.join(format!("{}.deleted", old_path));
+                ensure_no_symlinked_dirs(dest, &live_file)?;
+                archive.ensure_written()?;
 
                 if live_file.is_file() {
-                    if let Some(parent) = hist_file.parent() {
-                        fs::create_dir_all(parent)?;
+                    if fs::symlink_metadata(&hist_file).is_ok() {
+                        // An earlier interrupted run already archived the baseline version
+                        // here: never overwrite it. The live copy holds only unrecorded data.
+                        fs::remove_file(&live_file)?;
+                    } else {
+                        if let Some(parent) = hist_file.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::rename(&live_file, &hist_file)?;
                     }
-                    fs::rename(&live_file, &hist_file)?;
                     cleanup_empty_parents(&live_file, dest);
                 }
 
-                if let Some(parent) = deleted_marker.parent() {
-                    fs::create_dir_all(parent)?;
+                if can_write_deletion_marker(&baseline_map, old_path) {
+                    if let Some(parent) = deleted_marker.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    // Never truncate an existing file.
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(deleted_marker)?;
                 }
-                fs::File::create(deleted_marker)?;
             }
             if opts.verbose {
                 println!("D {}", old_path);
@@ -394,6 +445,7 @@ fn run_create_standard(
         pid,
         changes: &mut changes,
         summary: &mut summary,
+        archive: &mut archive,
     };
 
     for df in &mut discovered_files {
@@ -437,25 +489,7 @@ fn run_create_standard(
 
     if !opts.dry_run {
         if had_prior_state {
-            let archived_manifest = match prior_manifest {
-                Some(mut pm) => {
-                    pm.snapshot_name = archive_snap_name.clone();
-                    pm.excludes = opts.exclude_filter.raw_patterns().to_vec();
-                    pm
-                }
-                None => SnapshotManifest {
-                    comment: crate::models::default_manifest_comment(),
-                    version: 2,
-                    snapshot_name: archive_snap_name.clone(),
-                    snapshot_timestamp: now_utc,
-                    sources: mappings.clone(),
-                    summary: RunSummary::default(),
-                    excludes: opts.exclude_filter.raw_patterns().to_vec(),
-                    changes: Vec::new(),
-                    state: baseline_map.values().cloned().collect(),
-                },
-            };
-            save_manifest(&snap_dir, &archived_manifest)?;
+            archive.ensure_written()?;
         }
 
         let new_baseline = SnapshotManifest {
@@ -605,6 +639,7 @@ fn run_create_flat(
 
     let mut current_source_paths: HashSet<String> = HashSet::new();
     let mut raw_discovered: Vec<(DiscoveredFile, String)> = Vec::new(); // (DF, file_name)
+    let mut scan_errors: Vec<String> = Vec::new();
 
     for m in &mappings {
         let src_root = Path::new(&m.source_path);
@@ -679,33 +714,38 @@ fn run_create_flat(
             continue;
         }
 
-        for entry in WalkDir::new(src_root)
-            .into_iter()
-            .filter_entry(|entry| {
-                if entry.depth() == 0 {
-                    return true;
+        for entry in WalkDir::new(src_root).into_iter().filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(src_root) {
+                let rel_str = normalize_rel_path(rel);
+                let is_dir = entry.file_type().is_dir();
+                if source_filter.is_excluded(&rel_str, is_dir) {
+                    return false;
                 }
-                if let Ok(rel) = entry.path().strip_prefix(src_root) {
-                    let rel_str = normalize_rel_path(rel);
-                    let is_dir = entry.file_type().is_dir();
-                    if source_filter.is_excluded(&rel_str, is_dir) {
-                        return false;
+                if is_dir {
+                    let sub_ignore = entry.path().join(".vcopyignore");
+                    if sub_ignore.is_file() {
+                        let _ =
+                            source_filter.add_patterns_from_file_with_prefix(&sub_ignore, &rel_str);
                     }
-                    if is_dir {
-                        let sub_ignore = entry.path().join(".vcopyignore");
-                        if sub_ignore.is_file() {
-                            let _ = source_filter
-                                .add_patterns_from_file_with_prefix(&sub_ignore, &rel_str);
-                        }
-                    }
-                    true
-                } else {
-                    true
                 }
-            })
-            .filter_map(|e| e.ok())
-            .filter(|e| e.depth() >= 1)
-        {
+                true
+            } else {
+                true
+            }
+        }) {
+            // Never drop walk errors silently: an unreadable directory would otherwise look
+            // like "all of its files were deleted" and their live copies would be archived.
+            let entry = match entry {
+                Ok(e) if e.depth() >= 1 => e,
+                Ok(_) => continue,
+                Err(err) => {
+                    scan_errors.push(describe_walk_error(&err));
+                    continue;
+                }
+            };
             let path = entry.path();
             if entry.file_type().is_file() {
                 if let Ok(rel) = path.strip_prefix(src_root) {
@@ -786,6 +826,8 @@ fn run_create_flat(
         }
     }
 
+    check_scan_errors(&scan_errors, opts.force)?;
+
     let now_utc = Utc::now();
     let now_local = Local::now();
     let raw_now_name = now_local.format("%Y-%m-%d_%H%M%S").to_string();
@@ -825,6 +867,18 @@ fn run_create_flat(
     // Displaced states to archive for the previous baseline snapshot
     let mut archived_states = baseline_map.clone();
 
+    // Archive files referenced by any recorded snapshot; anything else matching `.v<N>` is an
+    // orphan (e.g. left by an interrupted run).
+    let mut referenced_archives: HashSet<String> = prior_flat_manifest
+        .as_ref()
+        .map(|f| {
+            f.snapshots
+                .iter()
+                .flat_map(|s| s.state.iter().filter_map(|st| st.archive_name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
     // 1. Process deletions first so their live stored_name is archived to .v<N> and freed
     for (old_path, old_state) in &baseline_map {
         if !current_source_paths.contains(old_path) {
@@ -847,27 +901,53 @@ fn run_create_flat(
                 continue;
             }
 
-            let (ver_name, next_ctr) = allocate_version_name(
-                stored,
-                &version_counters,
-                &existing_on_disk,
-                &allocated_stored_names,
-                opts.flat_date,
-                &archive_snap_name,
-            );
-            version_counters.insert(stored.to_string(), next_ctr);
+            let live_file = dest.join(stored);
+            let live_is_file = live_file.is_file();
+            let live_ok = live_is_file && live_matches_base(&live_file, old_state);
+            let orphan = if live_ok {
+                None
+            } else {
+                find_orphan_archive(
+                    stored,
+                    old_state,
+                    &existing_on_disk,
+                    &referenced_archives,
+                    dest,
+                )
+            };
+            let reuse_orphan = orphan.is_some();
+            let ver_name = match orphan {
+                Some(o) => {
+                    referenced_archives.insert(o.clone());
+                    o
+                }
+                None => {
+                    let (v, next_ctr) = allocate_version_name(
+                        stored,
+                        &version_counters,
+                        &existing_on_disk,
+                        &allocated_stored_names,
+                        opts.flat_date,
+                        &archive_snap_name,
+                    );
+                    version_counters.insert(stored.to_string(), next_ctr);
+                    existing_on_disk.insert(v.clone());
+                    v
+                }
+            };
             existing_on_disk.remove(stored);
-            existing_on_disk.insert(ver_name.clone());
 
             if let Some(arch_st) = archived_states.get_mut(old_path) {
                 arch_st.archive_name = Some(ver_name.clone());
             }
 
-            if !opts.dry_run {
-                let live_file = dest.join(stored);
-                if live_file.is_file() {
-                    let hist_file = dest.join(&ver_name);
-                    fs::rename(&live_file, &hist_file)?;
+            if !opts.dry_run && live_is_file {
+                if reuse_orphan {
+                    // The baseline version already sits in the orphaned archive file; the live
+                    // copy holds only unrecorded data from the interrupted run.
+                    fs::remove_file(&live_file)?;
+                } else {
+                    fs::rename(&live_file, dest.join(&ver_name))?;
                 }
             }
             if opts.verbose {
@@ -918,7 +998,7 @@ fn run_create_flat(
                     let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                     let (copied, crc32) =
                         copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter)?;
-                    df.crc32 = Some(crc32);
+                    record_copied(df, &dest_file, copied, crc32);
                     summary.bytes_transferred += copied;
                 }
                 if opts.verbose {
@@ -941,31 +1021,67 @@ fn run_create_flat(
                     });
                     summary.files_modified += 1;
 
-                    let (ver_name, next_ctr) = allocate_version_name(
-                        stored_name,
-                        &version_counters,
-                        &existing_on_disk,
-                        &allocated_stored_names,
-                        opts.flat_date,
-                        &archive_snap_name,
-                    );
-                    version_counters.insert(stored_name.to_string(), next_ctr);
-                    existing_on_disk.insert(ver_name.clone());
+                    // Normally the live file is the baseline version. After an interrupted
+                    // run it may already have been replaced, with the baseline version left in
+                    // an unreferenced .v<N> file: reuse that instead of mislabelling the live
+                    // copy.
+                    let live_ok = dest_exists && live_matches_base(&dest_file, base);
+                    let orphan = if live_ok {
+                        None
+                    } else {
+                        find_orphan_archive(
+                            stored_name.as_str(),
+                            base,
+                            &existing_on_disk,
+                            &referenced_archives,
+                            dest,
+                        )
+                    };
+                    let reuse_orphan = orphan.is_some();
+                    let ver_name = match orphan {
+                        Some(o) => {
+                            referenced_archives.insert(o.clone());
+                            o
+                        }
+                        None => {
+                            let (v, next_ctr) = allocate_version_name(
+                                stored_name.as_str(),
+                                &version_counters,
+                                &existing_on_disk,
+                                &allocated_stored_names,
+                                opts.flat_date,
+                                &archive_snap_name,
+                            );
+                            version_counters.insert(stored_name.to_string(), next_ctr);
+                            existing_on_disk.insert(v.clone());
+                            v
+                        }
+                    };
 
                     if let Some(arch_st) = archived_states.get_mut(&df.rel_str) {
                         arch_st.archive_name = Some(ver_name.clone());
                     }
 
                     if !opts.dry_run {
-                        if dest_exists {
-                            let hist_file = dest.join(&ver_name);
+                        let hist_file = dest.join(&ver_name);
+                        let mut moved = false;
+                        if dest_exists && !reuse_orphan {
                             fs::rename(&dest_file, &hist_file)?;
+                            moved = true;
                         }
                         let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                        let (copied, crc32) =
-                            copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter)?;
-                        df.crc32 = Some(crc32);
-                        summary.bytes_transferred += copied;
+                        match copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter) {
+                            Ok((copied, crc32)) => {
+                                record_copied(df, &dest_file, copied, crc32);
+                                summary.bytes_transferred += copied;
+                            }
+                            Err(e) => {
+                                if moved {
+                                    let _ = fs::rename(&hist_file, &dest_file);
+                                }
+                                return Err(e);
+                            }
+                        }
                     }
                     if opts.verbose {
                         println!("M {} -> {} (v{})", df.rel_str, stored_name, ver_name);
@@ -1146,7 +1262,15 @@ fn allocate_flat_stored_name(
     allocated_stored_names: &HashSet<String>,
     existing_on_disk: &HashSet<String>,
 ) -> String {
-    let sanitized = sanitize_segment(file_name);
+    let mut sanitized = sanitize_segment(file_name);
+    // A hidden name that looks like a staging file (".x.tmp.y") or other reserved name can
+    // never be stored as-is, and every "_<k>" variant would stay reserved too (endless loop).
+    // Store it under a visible name instead; the logical path is kept in the manifest.
+    if is_reserved_flat_name(&sanitized) {
+        if let Some(rest) = sanitized.strip_prefix('.') {
+            sanitized = format!("_{}", rest);
+        }
+    }
     let (stem, ext) = split_stem_ext(&sanitized);
 
     // 1. Try exact name if not reserved and unused
@@ -1224,6 +1348,129 @@ struct EvalContext<'a> {
     pid: u32,
     changes: &'a mut Vec<FileChange>,
     summary: &'a mut RunSummary,
+    archive: &'a mut ArchiveWriter,
+}
+
+/// Lazily writes the archived snapshot manifest right before the first file is displaced
+/// into the snapshot directory.
+struct ArchiveWriter {
+    snap_dir: PathBuf,
+    manifest: Option<SnapshotManifest>,
+}
+
+impl ArchiveWriter {
+    fn ensure_written(&mut self) -> io::Result<()> {
+        if let Some(m) = self.manifest.take() {
+            if let Err(e) = save_manifest(&self.snap_dir, &m) {
+                self.manifest = Some(m);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A "<path>.deleted" marker is only a hint for manifest recovery, so it is skipped when a
+/// tracked file or directory of that name may need to be archived at the same location (a
+/// marker there would be mistaken for the archived original), or when the name would be too long.
+fn can_write_deletion_marker(baseline_map: &BTreeMap<String, FileState>, path: &str) -> bool {
+    let marker = format!("{}.deleted", path);
+    let marker_dir = format!("{}/", marker);
+    let name_len = marker.rsplit('/').next().map_or(0, str::len);
+    name_len <= 255
+        && !baseline_map.contains_key(&marker)
+        && !baseline_map
+            .range(marker_dir.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&marker_dir))
+}
+
+fn describe_walk_error(err: &walkdir::Error) -> String {
+    match err.path() {
+        Some(p) => format!("{}: {}", p.display(), err),
+        None => err.to_string(),
+    }
+}
+
+/// Unreadable source directories must not be mistaken for deleted files.
+fn check_scan_errors(scan_errors: &[String], force: bool) -> io::Result<()> {
+    if scan_errors.is_empty() {
+        return Ok(());
+    }
+    let shown: Vec<&str> = scan_errors.iter().take(10).map(String::as_str).collect();
+    let more = scan_errors.len().saturating_sub(shown.len());
+    let list = format!(
+        "{}{}",
+        shown.join("\n  "),
+        if more > 0 {
+            format!("\n  ... and {} more", more)
+        } else {
+            String::new()
+        }
+    );
+    if force {
+        eprintln!(
+            "Warning: {} source path(s) could not be read; with --force their files are treated as deleted:\n  {}",
+            scan_errors.len(),
+            list
+        );
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "Safety error: {} source path(s) could not be read. Aborting so their files are not treated as deleted (pass --force to proceed anyway):\n  {}",
+            scan_errors.len(),
+            list
+        ),
+    ))
+}
+
+/// After a copy, record what was actually copied. If the source changed size during the copy
+/// (e.g. a growing log), the scan-time size would not match the destination, so take size from
+/// the copy and mtime from the copied file (forcing a re-check on the next run).
+fn record_copied(df: &mut DiscoveredFile, dest_file: &Path, copied: u64, crc32: u32) {
+    df.crc32 = Some(crc32);
+    if copied != df.size {
+        df.size = copied;
+        if let Ok((_, mtime_ns, _)) = get_file_metadata(dest_file) {
+            df.mtime_ns = mtime_ns;
+        }
+    }
+}
+
+/// Cheap check whether the live flat file still holds the baseline version (size + mtime within
+/// the FAT slip window, falling back to CRC32 only when metadata disagrees).
+fn live_matches_base(path: &Path, base: &FileState) -> bool {
+    match get_file_metadata(path) {
+        Ok((size, mtime_ns, _)) if size == base.size => {
+            mtime_ns.abs_diff(base.mtime_ns) <= 2_000_000_000 || file_matches_state(path, base)
+        }
+        _ => false,
+    }
+}
+
+/// After an interrupted flat run, the baseline version of `stored` may already have been
+/// renamed to a `.v<N>` file that no manifest references yet. Find it so a retry records that
+/// file instead of archiving the (already replaced) live copy under the old metadata.
+fn find_orphan_archive(
+    stored: &str,
+    base: &FileState,
+    existing_on_disk: &HashSet<String>,
+    referenced: &HashSet<String>,
+    dest: &Path,
+) -> Option<String> {
+    let mut candidates: Vec<&String> = existing_on_disk
+        .iter()
+        .filter(|n| {
+            !referenced.contains(*n) && parse_version_filename(n).is_some_and(|(b, _)| b == stored)
+        })
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .find(|n| file_matches_state(&dest.join(n), base))
+        .cloned()
 }
 
 /// Determines the CRC32 for a discovered source file during the scan phase:
@@ -1296,6 +1543,9 @@ fn is_file_content_modified(base: &FileState, df: &DiscoveredFile) -> bool {
 fn eval_file(df: &mut DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
     let rel_str = df.rel_str.clone();
     let dest_file = ctx.dest.join(&rel_str);
+    if !ctx.opts.dry_run {
+        ensure_no_symlinked_dirs(ctx.dest, &dest_file)?;
+    }
     let dest_exists = dest_file.is_file();
 
     match ctx.baseline_map.get(&rel_str) {
@@ -1314,7 +1564,7 @@ fn eval_file(df: &mut DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
                 let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let (copied, crc32) =
                     copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter)?;
-                df.crc32 = Some(crc32);
+                record_copied(df, &dest_file, copied, crc32);
                 ctx.summary.bytes_transferred += copied;
             }
             if ctx.opts.verbose {
@@ -1338,18 +1588,35 @@ fn eval_file(df: &mut DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
                 ctx.summary.files_modified += 1;
 
                 if !ctx.opts.dry_run {
+                    let hist_target = ctx.snap_dir.join(&rel_str);
+                    let mut moved = false;
                     if dest_exists {
-                        let hist_target = ctx.snap_dir.join(&rel_str);
-                        if let Some(parent) = hist_target.parent() {
-                            fs::create_dir_all(parent)?;
+                        ctx.archive.ensure_written()?;
+                        // If an earlier interrupted run already archived the baseline version
+                        // here, keep it: the live file then holds unrecorded newer content and
+                        // must never overwrite the archived original.
+                        if fs::symlink_metadata(&hist_target).is_err() {
+                            if let Some(parent) = hist_target.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            fs::rename(&dest_file, &hist_target)?;
+                            moved = true;
                         }
-                        fs::rename(&dest_file, &hist_target)?;
                     }
                     let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-                    let (copied, crc32) =
-                        copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter)?;
-                    df.crc32 = Some(crc32);
-                    ctx.summary.bytes_transferred += copied;
+                    match copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter) {
+                        Ok((copied, crc32)) => {
+                            record_copied(df, &dest_file, copied, crc32);
+                            ctx.summary.bytes_transferred += copied;
+                        }
+                        Err(e) => {
+                            // Put the previous version back so the live mirror stays complete.
+                            if moved {
+                                let _ = fs::rename(&hist_target, &dest_file);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
                 if ctx.opts.verbose {
                     println!("M {}", rel_str);

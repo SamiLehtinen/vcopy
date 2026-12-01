@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -9,8 +9,8 @@ use chrono::{Datelike, NaiveDateTime};
 use walkdir::WalkDir;
 
 use crate::history::{
-    is_flat_repo, list_snapshots, load_flat_manifest, load_manifest, safe_remove_snapshot_dir,
-    save_flat_manifest,
+    is_flat_repo, is_snapshot_metadata_path, list_snapshots, load_flat_manifest, load_manifest,
+    safe_remove_snapshot_dir, save_flat_manifest, upgrade_legacy_snapshot_manifest,
 };
 use crate::lock::{acquire_flat_lock, acquire_lock};
 use crate::models::SnapshotManifest;
@@ -182,11 +182,15 @@ fn preserve_needed_files(
         return Ok(());
     }
 
-    let needed_paths: HashSet<&str> = prev_manifest
+    // Free the legacy root "manifest.json" path in the kept snapshot so a needed user file
+    // of that name can be migrated into it.
+    upgrade_legacy_snapshot_manifest(prev_kept_dir)?;
+
+    let needed_sizes: HashMap<&str, u64> = prev_manifest
         .state
         .iter()
         .filter(|st| is_safe_relative_path(&st.path))
-        .map(|st| st.path.as_str())
+        .map(|st| (st.path.as_str(), st.size))
         .collect();
 
     let pid = process::id();
@@ -196,26 +200,28 @@ fn preserve_needed_files(
             continue;
         }
         let file_path = entry.path();
-        let file_name = file_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        if file_name == "manifest.json" || file_name.ends_with(".deleted") {
-            continue;
-        }
-
         let rel = match file_path.strip_prefix(prune_dir) {
             Ok(r) => r,
             Err(_) => continue,
         };
         let rel_str = normalize_rel_path(rel);
-        if !is_safe_relative_path(&rel_str) {
+        // Only skip genuine vcopy metadata. User files named "*.deleted" or a nested
+        // "manifest.json" are real data and are migrated whenever the kept snapshot needs them.
+        if is_snapshot_metadata_path(prune_dir, &rel_str) {
             continue;
         }
 
-        if needed_paths.contains(rel_str.as_str()) {
+        if let Some(&size) = needed_sizes.get(rel_str.as_str()) {
+            // An empty "*.deleted" file can be a deletion marker that shares its name with a
+            // user file. It must never stand in for a file recorded with content.
+            let marker_name_clash = size != 0 && rel_str.ends_with(".deleted");
+            if marker_name_clash && entry.metadata().is_ok_and(|m| m.len() == 0) {
+                continue;
+            }
             let target_path = prev_kept_dir.join(&rel_str);
-            if !target_path.exists() {
+            let target_is_marker = marker_name_clash
+                && fs::metadata(&target_path).is_ok_and(|m| m.is_file() && m.len() == 0);
+            if target_is_marker || !target_path.exists() {
                 if let Some(parent) = target_path.parent() {
                     fs::create_dir_all(parent)?;
                 }

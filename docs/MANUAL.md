@@ -29,7 +29,7 @@ Syncs `/home/user/documents` into `/mnt/usb/backup`:
 ```bash
 vcopy /home/user/documents /mnt/usb/backup
 ```
-The live files appear directly in `/mnt/usb/backup/documents/` as regular uncompressed files. Historical snapshots are archived in `.version-history/`.
+The live files appear directly in `/mnt/usb/backup/` (a single source's contents go straight into the destination; multiple sources each get a subfolder) as regular uncompressed files. Historical snapshots are archived in `.version-history/`.
 
 ---
 
@@ -294,11 +294,11 @@ The live mirror resides at `<dest>/` exactly matching the source hierarchy. When
     ├── .lock                           # Transient advisory lock / PID fallback (removed on completion)
     ├── baseline.json                   # Current live manifest
     ├── 2026-11-09_083000/              # Historical snapshot folder
-    │   ├── manifest.json               # Full manifest for this snapshot
+    │   ├── .version-history.manifest.json # Full manifest for this snapshot
     │   └── documents/
     │       └── report.pdf              # Displaced prior version from 08:30:00
     └── 2026-11-09_090000/              # Historical snapshot folder
-        ├── manifest.json
+        ├── .version-history.manifest.json
         └── documents/
             ├── old_file.txt            # Displaced file
             └── old_file.txt.deleted    # Zero-byte deletion marker

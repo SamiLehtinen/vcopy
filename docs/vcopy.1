@@ -1,4 +1,4 @@
-.TH VCOPY 1 "November 2026" "vcopy 0.4.1" "User Commands"
+.TH VCOPY 1 "December 2026" "vcopy 0.4.2" "User Commands"
 .SH NAME
 vcopy \- directly browseable, zero-link, multi-platform backup and sync tool with historical versioning
 .SH SYNOPSIS
@@ -33,7 +33,7 @@ $ vcopy /home/user/documents /mnt/usb/backup
 .fi
 .RE
 .PP
-Live mirror files are immediately browseable at \fI/mnt/usb/backup/documents/\fR as standard uncompressed files. Historical snapshots are archived under \fI.version-history/\fR.
+Live mirror files are immediately browseable directly at \fI/mnt/usb/backup/\fR (a single source's contents go straight into the destination; multiple sources each get a subfolder) as standard uncompressed files. Historical snapshots are archived under \fI.version-history/\fR.
 .SS 2. Multiple Sources
 Pass multiple sources positionally or with the \fB\-s\fR / \fB\-\-sources\fR flag:
 .PP

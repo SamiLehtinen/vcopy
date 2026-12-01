@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -241,7 +242,23 @@ fn acquire_lock_named(dest: &Path, dir_name: &str, file_name: &str) -> io::Resul
 }
 
 fn is_process_alive(pid: u32) -> bool {
-    #[cfg(unix)]
+    // kill(pid, 0) works on Linux and macOS (macOS has no /proc). EPERM means the process
+    // exists but belongs to another user, so it is alive.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         Path::new(&format!("/proc/{}", pid)).exists()
     }

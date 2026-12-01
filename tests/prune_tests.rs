@@ -590,3 +590,57 @@ fn test_keep_last_supplements_gfs_and_aliases() {
     assert!(hist_dir.join("2025-06-20_105000").is_dir());
     assert!(!hist_dir.join("2025-06-20_104000").exists());
 }
+
+/// Older releases wrote an empty "<x>.deleted" marker even when a real file had that name.
+/// Such a marker must neither occupy nor block the real file during consolidation.
+#[test]
+fn test_prune_empty_marker_never_replaces_recorded_file() {
+    for marker_in_kept in [true, false] {
+        let ctx = common::TestContext::new("prune_marker");
+        let vcopy = |args: &[&str]| {
+            let st = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        let src = ctx.src.to_str().unwrap();
+        let dst = ctx.dst.to_str().unwrap();
+        let hist = ctx.dst.join(".version-history");
+        let snapshot_names = || {
+            let mut names: Vec<String> = fs::read_dir(&hist)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let run = |o: &str| {
+            ctx.write_src_file("o", o.as_bytes());
+            vcopy(&["create", src, dst]);
+            thread::sleep(Duration::from_millis(1050));
+        };
+
+        ctx.write_src_file("x.deleted", b"precious original");
+        run("1");
+        run("22");
+        let kept = "2020-01-01_010000";
+        fs::rename(hist.join(&snapshot_names()[0]), hist.join(kept)).unwrap();
+        run("333"); // pruned, does not touch x.deleted
+        ctx.write_src_file("x.deleted", b"replacement content, longer");
+        run("4444"); // pruned, archives the original
+        run("55555");
+
+        let names = snapshot_names();
+        let planted = if marker_in_kept { kept } else { &names[1] };
+        fs::write(hist.join(planted).join("x.deleted"), b"").unwrap();
+
+        vcopy(&["prune", "-0", "--yearly", "2", dst]);
+        assert_eq!(
+            fs::read(hist.join(kept).join("x.deleted")).unwrap(),
+            b"precious original"
+        );
+    }
+}

@@ -1256,7 +1256,8 @@ fn test_manifest_metadata_comment() {
         .filter(|e| e.path().is_dir())
         .collect();
     assert_eq!(snapshots.len(), 1);
-    let snap_manifest_raw = fs::read_to_string(snapshots[0].path().join("manifest.json")).unwrap();
+    let snap_manifest_raw =
+        fs::read_to_string(snapshots[0].path().join(".version-history.manifest.json")).unwrap();
     assert!(snap_manifest_raw.contains("\"_comment\": \"Created and managed by vcopy"));
 
     // 3. Test flat mode manifest comment
@@ -1428,11 +1429,11 @@ fn test_orphan_scan_recovery_hierarchical_mode() {
     let snap_name = snapshots[0].file_name().to_string_lossy().to_string();
     assert!(snap_dir.join("file1.txt").is_file());
     assert!(snap_dir.join("to_delete.txt.deleted").is_file());
-    assert!(snap_dir.join("manifest.json").is_file());
+    assert!(snap_dir.join(".version-history.manifest.json").is_file());
     assert!(hist_dir.join("baseline.json").is_file());
 
     // 3. Intentionally DESTROY manifest.json and baseline.json
-    fs::remove_file(snap_dir.join("manifest.json")).unwrap();
+    fs::remove_file(snap_dir.join(".version-history.manifest.json")).unwrap();
     fs::remove_file(hist_dir.join("baseline.json")).unwrap();
 
     // 4. Verify vcopy list auto-reconstructs manifest.json and baseline.json
@@ -1449,7 +1450,7 @@ fn test_orphan_scan_recovery_hierarchical_mode() {
         list_stdout
     );
     assert!(
-        snap_dir.join("manifest.json").is_file(),
+        snap_dir.join(".version-history.manifest.json").is_file(),
         "manifest.json should be auto-reconstructed"
     );
     assert!(
@@ -1458,7 +1459,8 @@ fn test_orphan_scan_recovery_hierarchical_mode() {
     );
 
     // Verify reconstructed manifest accurately captured displaced file and deleted marker
-    let reconstructed_manifest_raw = fs::read_to_string(snap_dir.join("manifest.json")).unwrap();
+    let reconstructed_manifest_raw =
+        fs::read_to_string(snap_dir.join(".version-history.manifest.json")).unwrap();
     let reconstructed_json: serde_json::Value =
         serde_json::from_str(&reconstructed_manifest_raw).unwrap();
     assert_eq!(reconstructed_json["summary"]["files_modified"], 1);
@@ -2478,4 +2480,62 @@ fn test_metadata_first_default_and_checksum_flag() {
         .status()
         .unwrap();
     assert!(verify2.success());
+}
+
+/// A tracked "<x>.deleted" file shares its archive path with the deletion marker of "<x>".
+/// Its previous version must survive whether it is modified or deleted alongside "<x>".
+#[test]
+fn test_deleted_suffix_files_survive_marker_collision() {
+    for delete_both in [false, true] {
+        let ctx = TestContext::new("marker_collision");
+        let run = || {
+            let st = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+                .arg("create")
+                .arg(&ctx.src)
+                .arg(&ctx.dst)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        ctx.write_src_file("x", b"plain");
+        ctx.write_src_file("x.deleted", b"precious original");
+        ctx.write_src_file("keep", b"k");
+        run();
+        thread::sleep(Duration::from_millis(1050));
+
+        fs::remove_file(ctx.src.join("x")).unwrap();
+        if delete_both {
+            fs::remove_file(ctx.src.join("x.deleted")).unwrap();
+        } else {
+            ctx.write_src_file("x.deleted", b"replacement content, longer");
+        }
+        run();
+
+        let archived: Vec<_> = fs::read_dir(ctx.dst.join(".version-history"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .collect();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(
+            fs::read(archived[0].path().join("x.deleted")).unwrap(),
+            b"precious original"
+        );
+
+        let out = ctx.dir.join("out");
+        let st = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+            .arg("restore")
+            .arg("-t")
+            .arg(archived[0].file_name())
+            .arg(&ctx.dst)
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(fs::read(out.join("x")).unwrap(), b"plain");
+        assert_eq!(
+            fs::read(out.join("x.deleted")).unwrap(),
+            b"precious original"
+        );
+    }
 }

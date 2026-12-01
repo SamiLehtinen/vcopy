@@ -14,6 +14,58 @@ use crate::util::{
     is_safe_flat_filename, is_safe_relative_path, parse_version_filename,
 };
 
+/// File name of the manifest inside each hierarchical snapshot directory.
+/// The `.version-history.` prefix is rejected by `is_safe_relative_path`, so it can never
+/// collide with a displaced user file (unlike the legacy `manifest.json` name).
+pub const SNAPSHOT_MANIFEST_NAME: &str = ".version-history.manifest.json";
+/// Manifest file name used by vcopy <= 0.4.1 (still read for compatibility).
+pub const LEGACY_SNAPSHOT_MANIFEST_NAME: &str = "manifest.json";
+
+/// Returns true when `rel_path` (relative to `snap_dir`) is vcopy metadata rather than a
+/// displaced user file. A root-level `manifest.json` is only metadata in legacy snapshot
+/// directories that have no new-style manifest.
+pub fn is_snapshot_metadata_path(snap_dir: &Path, rel_path: &str) -> bool {
+    if !is_safe_relative_path(rel_path) {
+        return true;
+    }
+    if rel_path == LEGACY_SNAPSHOT_MANIFEST_NAME {
+        return !snap_dir.join(SNAPSHOT_MANIFEST_NAME).is_file();
+    }
+    rel_path.starts_with(".manifest.json.tmp.")
+}
+
+/// Rewrites a legacy `manifest.json` snapshot manifest under the new name so that the
+/// root `manifest.json` path becomes free for a user file (e.g. during prune consolidation).
+pub fn upgrade_legacy_snapshot_manifest(snap_dir: &Path) -> io::Result<()> {
+    if snap_dir.join(SNAPSHOT_MANIFEST_NAME).is_file() {
+        return Ok(());
+    }
+    let legacy = snap_dir.join(LEGACY_SNAPSHOT_MANIFEST_NAME);
+    let Ok(file) = File::open(&legacy) else {
+        return Ok(());
+    };
+    let Ok(manifest) = serde_json::from_reader::<_, SnapshotManifest>(file) else {
+        return Ok(());
+    };
+    save_manifest(snap_dir, &manifest)?;
+    fs::remove_file(&legacy)
+}
+
+/// Best-effort durability: propagate real fsync failures, but tolerate filesystems
+/// that do not support fsync at all.
+fn sync_file(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || e.kind() == io::ErrorKind::InvalidInput =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotInfo {
     pub name: String,
@@ -419,7 +471,10 @@ pub fn save_flat_manifest(dest: &Path, manifest: &crate::models::FlatManifest) -
             let _ = fs::remove_file(&tmp_path);
             return Err(io::Error::other(e));
         }
-        let _ = file.sync_all();
+        if let Err(e) = sync_file(&file) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
     if let Err(e) = fs::rename(&tmp_path, &target_path) {
@@ -435,15 +490,22 @@ pub fn save_flat_manifest(dest: &Path, manifest: &crate::models::FlatManifest) -
     ));
 
     {
-        let mut file = File::create(&tmp_jsonl)?;
-        use std::io::Write;
-        for s in &manifest.snapshots {
-            let line = serde_json::to_string(s).map_err(io::Error::other)?;
-            writeln!(file, "{}", line)?;
+        let write_res = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp_jsonl)?;
+            use std::io::Write;
+            for s in &manifest.snapshots {
+                let line = serde_json::to_string(s).map_err(io::Error::other)?;
+                writeln!(file, "{}", line)?;
+            }
+            let baseline_line =
+                serde_json::to_string(&manifest.baseline).map_err(io::Error::other)?;
+            writeln!(file, "{}", baseline_line)?;
+            sync_file(&file)
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_jsonl);
+            return Err(e);
         }
-        let baseline_line = serde_json::to_string(&manifest.baseline).map_err(io::Error::other)?;
-        writeln!(file, "{}", baseline_line)?;
-        let _ = file.sync_all();
     }
 
     if let Err(e) = fs::rename(&tmp_jsonl, &jsonl_path) {
@@ -457,7 +519,14 @@ pub fn save_flat_manifest(dest: &Path, manifest: &crate::models::FlatManifest) -
 fn write_json_atomic(dir: &Path, file_name: &str, manifest: &SnapshotManifest) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let target_path = dir.join(file_name);
-    let tmp_path = dir.join(format!(".{}.tmp.{}", file_name, process::id()));
+    // Hidden names already start with '.', so don't produce a "..name" staging file
+    // (which would be a valid user path inside a snapshot directory).
+    let tmp_name = if file_name.starts_with('.') {
+        format!("{}.tmp.{}", file_name, process::id())
+    } else {
+        format!(".{}.tmp.{}", file_name, process::id())
+    };
+    let tmp_path = dir.join(tmp_name);
 
     {
         let file = File::create(&tmp_path)?;
@@ -465,7 +534,10 @@ fn write_json_atomic(dir: &Path, file_name: &str, manifest: &SnapshotManifest) -
             let _ = fs::remove_file(&tmp_path);
             return Err(io::Error::other(e));
         }
-        let _ = file.sync_all();
+        if let Err(e) = sync_file(&file) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
     if let Err(e) = fs::rename(&tmp_path, &target_path) {
@@ -489,16 +561,22 @@ pub fn recover_snapshot_manifest(snap_dir: &Path, snap_name: &str) -> io::Result
     let mut deleted_count = 0usize;
     let mut modified_count = 0usize;
 
-    // First collect all .deleted markers
+    // First collect all .deleted markers (zero-byte files; a non-empty "*.deleted" file is
+    // a real displaced user file and must not be mistaken for a marker).
     let mut deleted_paths = HashSet::new();
+    let mut deleted_markers = HashSet::new();
     for entry in WalkDir::new(snap_dir).min_depth(1).into_iter().flatten() {
         if entry.file_type().is_file() {
             let rel_path = match entry.path().strip_prefix(snap_dir) {
                 Ok(p) => p.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
             };
+            let is_empty = entry.metadata().map(|m| m.len() == 0).unwrap_or(false);
             if let Some(base) = rel_path.strip_suffix(".deleted") {
-                deleted_paths.insert(base.to_string());
+                if is_empty {
+                    deleted_paths.insert(base.to_string());
+                    deleted_markers.insert(rel_path.clone());
+                }
             }
         }
     }
@@ -509,9 +587,7 @@ pub fn recover_snapshot_manifest(snap_dir: &Path, snap_name: &str) -> io::Result
                 Ok(p) => p.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
             };
-            if rel_path == "manifest.json"
-                || rel_path.starts_with(".manifest.json.tmp.")
-                || rel_path.ends_with(".deleted")
+            if is_snapshot_metadata_path(snap_dir, &rel_path) || deleted_markers.contains(&rel_path)
             {
                 continue;
             }
@@ -603,12 +679,10 @@ pub fn recover_hierarchical_baseline(dest: &Path) -> Option<SnapshotManifest> {
         return None;
     }
 
-    // Try last snapshot if available
-    if let Some((_, m)) = load_last_manifest(dest) {
-        let _ = save_baseline(dest, &m);
-        return Some(m);
-    }
-
+    // NOTE: the newest historical snapshot manifest describes the state *before* the last
+    // run, not the live mirror. Using it as the baseline would make the next sync archive
+    // current live files over the older versions already stored in that snapshot directory.
+    // The live state is therefore always rebuilt by scanning the live mirror itself.
     let snapshots = list_snapshots(dest).unwrap_or_default();
 
     let mut live_states = Vec::new();
@@ -649,7 +723,22 @@ pub fn recover_hierarchical_baseline(dest: &Path) -> Option<SnapshotManifest> {
         return None;
     }
 
-    let snap_name = Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    // The recovered live point must sort after every historical snapshot and must not reuse
+    // an existing snapshot directory name (sync archives into a directory of this name).
+    let now_name = Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    let preferred = match snapshots.last() {
+        Some(last) if last.name >= now_name => {
+            NaiveDateTime::parse_from_str(&last.name, "%Y-%m-%d_%H%M%S")
+                .map(|dt| {
+                    (dt + Duration::seconds(1))
+                        .format("%Y-%m-%d_%H%M%S")
+                        .to_string()
+                })
+                .unwrap_or(now_name)
+        }
+        _ => now_name,
+    };
+    let snap_name = unique_snapshot_name(&hist_dir, &preferred);
     let manifest = SnapshotManifest {
         comment: crate::models::default_manifest_comment(),
         version: 2,
@@ -672,10 +761,16 @@ pub fn recover_hierarchical_baseline(dest: &Path) -> Option<SnapshotManifest> {
 }
 
 pub fn load_manifest(snap_dir: &Path) -> io::Result<SnapshotManifest> {
-    let manifest_path = snap_dir.join("manifest.json");
-    if let Ok(file) = File::open(&manifest_path) {
-        if let Ok(manifest) = serde_json::from_reader(file) {
-            return Ok(manifest);
+    for name in [SNAPSHOT_MANIFEST_NAME, LEGACY_SNAPSHOT_MANIFEST_NAME] {
+        // A root "manifest.json" next to a new-style manifest is a displaced user file.
+        if name == LEGACY_SNAPSHOT_MANIFEST_NAME && snap_dir.join(SNAPSHOT_MANIFEST_NAME).is_file()
+        {
+            continue;
+        }
+        if let Ok(file) = File::open(snap_dir.join(name)) {
+            if let Ok(manifest) = serde_json::from_reader(file) {
+                return Ok(manifest);
+            }
         }
     }
     if let Some(snap_name) = snap_dir.file_name().and_then(|s| s.to_str()) {
@@ -685,24 +780,29 @@ pub fn load_manifest(snap_dir: &Path) -> io::Result<SnapshotManifest> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        format!("manifest.json not found in '{}'", snap_dir.display()),
+        format!("snapshot manifest not found in '{}'", snap_dir.display()),
     ))
 }
 
 pub fn save_manifest(snap_dir: &Path, manifest: &SnapshotManifest) -> io::Result<()> {
-    write_json_atomic(snap_dir, "manifest.json", manifest)
+    write_json_atomic(snap_dir, SNAPSHOT_MANIFEST_NAME, manifest)
 }
 
 pub fn load_baseline(dest: &Path) -> Option<SnapshotManifest> {
     let baseline_path = dest.join(".version-history").join("baseline.json");
-    if let Ok(file) = File::open(&baseline_path) {
-        if let Ok(manifest) = serde_json::from_reader::<_, SnapshotManifest>(file) {
-            return Some(manifest);
+    if baseline_path.exists() {
+        match File::open(&baseline_path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                serde_json::from_reader::<_, SnapshotManifest>(f).map_err(|e| e.to_string())
+            }) {
+            Ok(manifest) => return Some(manifest),
+            Err(e) => eprintln!(
+                "Warning: '{}' is unreadable or corrupt ({}); rebuilding the live mirror state by scanning the destination.",
+                baseline_path.display(),
+                e
+            ),
         }
-    }
-    if let Some((_, m)) = load_last_manifest(dest) {
-        let _ = save_baseline(dest, &m);
-        return Some(m);
     }
     recover_hierarchical_baseline(dest)
 }
@@ -710,15 +810,6 @@ pub fn load_baseline(dest: &Path) -> Option<SnapshotManifest> {
 pub fn save_baseline(dest: &Path, manifest: &SnapshotManifest) -> io::Result<()> {
     let hist_dir = dest.join(".version-history");
     write_json_atomic(&hist_dir, "baseline.json", manifest)
-}
-
-pub fn load_last_manifest(dest: &Path) -> Option<(PathBuf, SnapshotManifest)> {
-    let snapshots = list_snapshots(dest).ok()?;
-    let last = snapshots.last()?;
-    match load_manifest(&last.path) {
-        Ok(m) => Some((last.path.clone(), m)),
-        Err(_) => None,
-    }
 }
 
 pub fn safe_remove_snapshot_dir(

@@ -1,6 +1,6 @@
 # Engineering Specification: `vcopy`
 
-**Version:** 0.4.1  
+**Version:** 0.4.2  
 **Author:** Sami Lehtinen  
 **License:** 0BSD  
 
@@ -18,7 +18,7 @@
 
 * **Zero Links:** Never creates or follows hardlinks, symlinks, or block reflinks. Safely works across external USB drives, FAT32, exFAT, network shares, and filesystems without link support.
 * **Directly Browseable Destination:** Files in the destination mirror root are always raw, uncompressed files accessible by standard OS file managers (Windows Explorer, macOS Finder, Linux file managers) without proprietary extractors.
-* **Nanosecond Timestamps & CRC32 Integrity:** Overcomes exFAT/FAT32 2-second timestamp drift by persisting exact source nanosecond modification timestamps (`mtime_ns`) and SIMD-accelerated CRC32 checksums in metadata manifests (`baseline.json`, `manifest.json`, and `.version-history.manifest.jsonl`). By default, incremental `sync` is metadata-first: files with exact matching `(size, mtime_ns)` reuse their recorded `crc32` without re-reading disk, files whose `mtime_ns` drifted within 2 seconds fall back to an uncached CRC32 check, and new/modified files stream their CRC32 on the fly during `copy_atomic_with_crc32`. Passing `--checksum` (alias `--crc32`) forces full source CRC32 comparison on every file. One-shot CRC32 reads (`verify`, `--dry-run`, initial destination ingestion, and unchanged `--checksum`/slip scans) apply platform cache hints for `>= 1 MiB` files (Linux `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; macOS `fcntl(F_NOCACHE, 1)` + `F_RDAHEAD`; Windows `FILE_FLAG_SEQUENTIAL_SCAN`).
+* **Nanosecond Timestamps & CRC32 Integrity:** Overcomes exFAT/FAT32 2-second timestamp drift by persisting exact source nanosecond modification timestamps (`mtime_ns`) and SIMD-accelerated CRC32 checksums in metadata manifests (`baseline.json`, per-snapshot `.version-history.manifest.json`, and `.version-history.manifest.jsonl`). By default, incremental `sync` is metadata-first: files with exact matching `(size, mtime_ns)` reuse their recorded `crc32` without re-reading disk, files whose `mtime_ns` drifted within 2 seconds fall back to an uncached CRC32 check, and new/modified files stream their CRC32 on the fly during `copy_atomic_with_crc32`. Passing `--checksum` (alias `--crc32`) forces full source CRC32 comparison on every file. One-shot CRC32 reads (`verify`, `--dry-run`, initial destination ingestion, and unchanged `--checksum`/slip scans) apply platform cache hints for `>= 1 MiB` files (Linux `POSIX_FADV_SEQUENTIAL`/`NOREUSE`/rolling 1 MiB `DONTNEED`; macOS `fcntl(F_NOCACHE, 1)` + `F_RDAHEAD`; Windows `FILE_FLAG_SEQUENTIAL_SCAN`).
 * **Cross-Platform Permission Preservation (`-p / --preserve-permissions`):** Optional tracking of Unix file mode permissions and Windows/DOS readonly attributes. Persisted in snapshot manifests and restored on compatible platforms without encumbering non-POSIX filesystems.
 * **Atomic Staging Writes & 3-Tier Streaming Cache Management:** All file copies and manifest writes use temporary staging files (`.<file>.tmp.<pid>.<counter>`) and atomic renames to prevent partial corruption from power failures or abrupt termination. File copies stream explicitly in userspace (never relying on `copy_file_range` reflinks) across three size tiers: (1) `< 1 MiB` uses a synchronous `64 KiB` stack buffer with zero heap allocations or threads; (2) `1 MiB .. 2 MiB` uses a synchronous `1 MiB` heap buffer; (3) `>= 2 MiB` uses a decoupled persistent single-writer `3 × 1 MiB` reusable heap ring-buffer pipeline (`src/copy_pipeline.rs`, serialized behind `OnceLock<Mutex<Option<CopyPipeline<File>>>>` to prevent HDD/USB/SMR multi-stream seek thrashing and allow concurrent reading and writing). Tiers 2 and 3 apply best-effort preallocation and platform cache hints (on Linux: `POSIX_FADV_SEQUENTIAL`, `POSIX_FADV_NOREUSE`, `fallocate(2)`, and a 1 MiB rolling `POSIX_FADV_DONTNEED` window; on macOS: `fcntl(F_NOCACHE, 1)` and `F_RDAHEAD` on readers; on Windows: `FILE_FLAG_SEQUENTIAL_SCAN` and `set_len`) to prevent dirty-page flush stalls.
 * **Strict Path, Purge & Safety Circuit Breakers:**
@@ -28,7 +28,7 @@
   * Rejects overlapping source/destination paths (`src == dest`, `dest` inside `src`, `src` inside `dest`) and restore paths (`target_out == dest`, `target_out` inside `dest`, `dest` inside `target_out`).
   * Validates all relative manifest paths via `is_safe_relative_path` (forbidding absolute paths, `..`, `.`, and `.version-history` path segments).
   * Enforces strict validation before removing snapshot directories during pruning (requiring 17-byte `YYYY-MM-DD_HHMMSS` format, direct parent containment, and non-symlink verification).
-* **Heuristic Orphan Scan Recovery:** In both flat and hierarchical modes, missing or destroyed metadata manifests (`manifest.json`, `baseline.json`, `.version-history.manifest.jsonl`) are automatically reconstructed on-the-fly by scanning filesystem contents, `.deleted` markers, and `.v<N>` version numbers.
+* **Heuristic Orphan Scan Recovery:** In both flat and hierarchical modes, missing or destroyed metadata manifests (per-snapshot `.version-history.manifest.json`, `baseline.json`, `.version-history.manifest.jsonl`) are automatically reconstructed on-the-fly by scanning filesystem contents, `.deleted` markers, and `.v<N>` version numbers.
 * **Non-Blocking Resilient Advisory Locking:** Modifying target paths requires an exclusive advisory lock on `.version-history/.lock` (or `.version-history.lock` in flat mode). Lock files are transient and automatically removed when the operation completes. If the underlying filesystem (e.g., exFAT FUSE) does not support POSIX `flock`/`fcntl`, it automatically cleans up the probe lock file and falls back to an atomic PID-file locking mechanism (`.version-history/.pid_lock`).
 
 ### Out-of-Scope Workloads
@@ -53,10 +53,10 @@ The live files mirror the source layout at `<destination>/`. Displaced historica
     ├── .lock                           # Advisory concurrency lock / pid fallback (transient; removed on completion)
     ├── baseline.json                   # Authoritative manifest of the current live mirror
     ├── 2026-11-09_083000/              # Historical snapshot folder (state at 08:30:00)
-    │   ├── manifest.json               # Full manifest snapshot for 08:30:00
+    │   ├── .version-history.manifest.json # Full manifest snapshot for 08:30:00
     │   └── file1.txt                   # Displaced version of file1 from 08:30:00
     └── 2026-11-09_090000/              # Historical snapshot folder (state at 09:00:00)
-        ├── manifest.json               # Full manifest snapshot for 09:00:00
+        ├── .version-history.manifest.json # Full manifest snapshot for 09:00:00
         └── photos/
             ├── img02.jpg               # Displaced version of img02 from 09:00:00
             ├── deleted_pic.jpg         # File displaced when deleted later
@@ -106,7 +106,7 @@ If `.version-history.manifest.jsonl` is damaged, missing, or out of sync:
 Data models are defined in `src/models.rs`.
 
 ### `SnapshotManifest`
-Authoritative snapshot manifest persisted in `baseline.json`, `<timestamp>/manifest.json`, and as line-delimited records in `manifest.jsonl`:
+Authoritative snapshot manifest persisted in `baseline.json`, `<timestamp>/.version-history.manifest.json` (legacy snapshots: `<timestamp>/manifest.json`, still read), and as line-delimited records in `manifest.jsonl`:
 ```rust
 pub struct SnapshotManifest {
     pub _comment: String,             // Tool provenance & restore guide notice
@@ -195,7 +195,7 @@ pub struct SourceMapping {
    - **Deleted:** Baseline entry absent from current source paths. Archived or tagged as deleted.
    - **Restored Missing:** Baseline entry matches source, but file is missing from destination disk. Re-copied atomically (self-healing).
 5. **Hierarchical Archiving Execution:**
-   - Deleted files in destination are moved to `.version-history/<archive_snap>/<path>` and marked with zero-byte `<path>.deleted`. Empty parent directories in `dest` are cleaned up.
+   - Deleted files in destination are moved to `.version-history/<archive_snap>/<path>` and marked with zero-byte `<path>.deleted` (a recovery hint only; omitted when a tracked file or directory has that name, since it may need to be archived at the same location, or when the file name would exceed 255 bytes). Empty parent directories in `dest` are cleaned up.
    - Modified files are moved from `dest/<path>` to `.version-history/<archive_snap>/<path>`.
 6. **Flat Archiving Execution:**
    - In `--flat` mode, historical revisions are retained directly in `<destination>/` using monotonic indices `<stem>.v<next>.<ext>` or snapshot timestamps `<stem>.<TIMESTAMP>.<ext>` if `--flat-date` is enabled.
@@ -233,7 +233,7 @@ pub struct SourceMapping {
 ### 4.4 Integrity Verification & Bit-Rot Detection (`src/verify.rs`)
 
 * Subcommands: `vcopy verify` and `vcopy check`.
-* Compares physical destination files against recorded manifests (`baseline.json`, `<snapshot>/manifest.json`, and `.version-history.manifest.jsonl`).
+* Compares physical destination files against recorded manifests (`baseline.json`, `<snapshot>/.version-history.manifest.json`, and `.version-history.manifest.jsonl`).
 * Modes:
   - **Full (default):** Recomputes SIMD-accelerated CRC32 checksums on disk and compares against manifest values, detecting bit-rot or silent data corruption.
   - **Quick (`--quick`):** Compares file existence, size in bytes, and nanosecond modification timestamps without reading file payloads.

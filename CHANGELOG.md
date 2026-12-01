@@ -4,6 +4,29 @@ All notable changes to `vcopy` starting from the initial public binary release (
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-01 — Data-safety fixes for interrupted runs, prune, restore, and config parsing
+
+### Changed
+- **Snapshot manifest renamed to `.version-history.manifest.json`:** Hierarchical snapshot directories now store their manifest under a reserved name that can never collide with a displaced user file. Legacy `manifest.json` manifests are still read, and are upgraded in place when prune consolidates files into that snapshot.
+- **Unreadable source directories abort the sync** (unless `--force`) instead of being treated as deleted.
+- **`restore`/`verify` validate `--time`** (`latest` or a `YYYY-MM-DD_HHMMSS` prefix). A target at or after the newest run now restores the live state; previously it silently returned an older snapshot.
+- **Restore reports every failed file** and returns non-zero, instead of stopping at the first; `restore` of `latest` now checks each live-mirror file against `baseline.json` (size/CRC32) and reports missing or corrupted files.
+
+### Fixed
+- **Interrupted sync retry could overwrite archived originals** with already-updated files. Archived files are never overwritten, a failed copy moves the previous version back into the live mirror, and the snapshot manifest is written before the first file is displaced. Flat mode reuses orphaned `.v<N>` files left by an interrupted run.
+- **A source file named `manifest.json`** at the source root lost its previous version (overwritten by the snapshot manifest).
+- **Lost or corrupt `baseline.json`** made the newest *historical* manifest act as the live state, so the next sync archived current files over older versions. The live state is now rebuilt by scanning the live mirror.
+- **Prune dropped real user files named `*.deleted` and nested `manifest.json` files** needed by older kept snapshots; zero-byte deletion markers no longer truncate an existing file, are not written where a tracked `<name>.deleted` file or folder may need archiving (or where the name would be too long), and empty markers from older releases never replace a recorded file during prune.
+- **Config booleans:** `force = no`/`off`/`False` silently meant `true`. Invalid boolean values are now errors and `yes/no/on/off/1/0` are accepted. Unquoted `:`, `#`, `;` and `//` inside values (e.g. `/mnt/backup:2026`, `/backup#1`, `//server/share`) no longer split or truncate them.
+- **Existing paths containing glob characters** (e.g. `Album [2020]`) are used literally instead of being expanded as patterns.
+- **Flat mode hang** on file names containing `.tmp.` (e.g. `report.tmp.2026.log`).
+- **Files growing during backup** recorded the scan-time size, making `verify` report corruption; the copied size is now recorded.
+- **`verify`** no longer reports a missing snapshot file after a content-identical 1-second mtime slip.
+- **Symlinked directories inside the destination** are refused instead of followed.
+- **Long file names** no longer fail because of the staging file name length.
+- **macOS PID-lock fallback** treated live locks as stale (no `/proc`); liveness now uses `kill(pid, 0)`.
+- **Manifest `fsync` failures** are no longer ignored.
+
 ## [0.4.1] - 2026-11-30 — Metadata-first incremental sync, opt-in `--checksum`, & cross-platform cache hints
 
 ### Added
