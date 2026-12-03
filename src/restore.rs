@@ -13,9 +13,9 @@ use crate::history::{
 use crate::models::{FileState, FlatManifest};
 use crate::util::{
     apply_file_permissions, compute_file_crc32, copy_atomic, copy_atomic_with_crc32,
-    file_matches_state, get_file_metadata, is_reserved_flat_name, is_safe_flat_filename,
-    is_safe_relative_path, mtime_ns_to_system_time, set_file_mtime, validate_restore_paths,
-    validate_time_target,
+    ensure_no_symlinked_dirs, file_matches_state, get_file_metadata, is_reserved_flat_name,
+    is_safe_flat_filename, is_safe_relative_path, mtime_ns_to_system_time, set_file_mtime,
+    validate_restore_paths, validate_time_target,
 };
 
 /// A recorded point (snapshot or live baseline) is "at or before" the requested target when
@@ -218,6 +218,7 @@ pub fn run_restore(opts: &RestoreOptions, dest: &Path, target_out: &Path) -> io:
 
         match source_to_copy {
             Some(src_file) => {
+                ensure_no_symlinked_dirs(target_out, &out_file)?;
                 let counter = RESTORE_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                 copy_atomic(&src_file, &out_file, pid, counter)?;
                 let _ = set_file_mtime(&out_file, mtime_ns_to_system_time(state.mtime_ns));
@@ -296,6 +297,7 @@ fn restore_latest(
                 continue;
             }
             let out_file = target_out.join(&st.path);
+            ensure_no_symlinked_dirs(target_out, &out_file)?;
             if restore_checked_copy(&live, &out_file, st, pid, preserve_permissions)? {
                 count += 1;
                 if verbose {
@@ -328,6 +330,7 @@ fn restore_latest(
                     }
                 }
                 let out_file = target_out.join(rel);
+                ensure_no_symlinked_dirs(target_out, &out_file)?;
                 let counter = RESTORE_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                 copy_atomic(path, &out_file, pid, counter)?;
                 if let Ok((_, _, mtime)) = get_file_metadata(path) {
@@ -502,6 +505,7 @@ fn restore_flat_manifest(
 
         match source_file {
             Some(src) => {
+                ensure_no_symlinked_dirs(target_out, &out_file)?;
                 let counter = RESTORE_COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                 copy_atomic(&src, &out_file, pid, counter)?;
                 let _ = set_file_mtime(&out_file, mtime_ns_to_system_time(state.mtime_ns));

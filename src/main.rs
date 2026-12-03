@@ -485,6 +485,9 @@ fn execute() -> Result<(), String> {
     let flatten = cli.flat || cfg.as_ref().and_then(|c| c.flatten).unwrap_or(false);
     let flat_date = cli.flat_date || cfg.as_ref().and_then(|c| c.flat_date).unwrap_or(false);
     let dry_run = cli.dry_run || cfg.as_ref().and_then(|c| c.dry_run).unwrap_or(false);
+    // A dry run must leave the destination untouched, including metadata that orphan scan
+    // recovery would otherwise rebuild and save.
+    history::set_persist_recovered_metadata(!dry_run);
     let checksum = cli.checksum || cfg.as_ref().and_then(|c| c.checksum).unwrap_or(false);
     let verbose = cli.verbose || cfg.as_ref().and_then(|c| c.verbose).unwrap_or(false);
     let preserve_permissions = cli.preserve_permissions

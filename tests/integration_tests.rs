@@ -2539,3 +2539,72 @@ fn test_deleted_suffix_files_survive_marker_collision() {
         );
     }
 }
+
+#[test]
+fn test_dry_run_does_not_persist_recovered_metadata() {
+    let ctx = TestContext::new("dry_run_no_recovery_write");
+    ctx.write_src_file("a.txt", b"first");
+
+    let st = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let baseline = ctx.dst.join(".version-history").join("baseline.json");
+    assert!(baseline.is_file());
+    fs::remove_file(&baseline).unwrap();
+
+    let st = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg("--dry-run")
+        .arg(&ctx.src)
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(
+        !baseline.exists(),
+        "--dry-run must not write a recovered baseline.json"
+    );
+
+    // Without --dry-run, read-only commands still rebuild and save missing metadata.
+    let st = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg("list")
+        .arg(&ctx.dst)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(baseline.is_file());
+}
+
+#[test]
+fn test_invalid_json_config_is_rejected() {
+    let ctx = TestContext::new("invalid_json_config");
+    ctx.write_src_file("a.txt", b"data");
+    let cfg = ctx.dir.join("backup.conf");
+    // Wrong value type for "verbose": must be reported, not re-read as CLI arguments.
+    fs::write(
+        &cfg,
+        format!(
+            "{{\n  \"sources\": \"{}\",\n  \"dest\": \"{}\",\n  \"verbose\": \"true\"\n}}\n",
+            ctx.src.display().to_string().replace('\\', "\\\\"),
+            ctx.dst.display().to_string().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_vcopy"))
+        .arg("--config")
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Failed to parse JSON configuration file"),
+        "unexpected stderr: {}",
+        stderr
+    );
+    assert!(fs::read_dir(&ctx.dst).unwrap().next().is_none());
+}

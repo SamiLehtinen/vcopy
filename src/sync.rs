@@ -879,6 +879,13 @@ fn run_create_flat(
         })
         .unwrap_or_default();
 
+    // Live files tracked by the baseline are never orphaned archives, even when their user
+    // file name happens to look like a version name (e.g. "notes.v1.txt").
+    let tracked_live_names: HashSet<String> = baseline_map
+        .values()
+        .filter_map(|st| st.stored_name.clone())
+        .collect();
+
     // 1. Process deletions first so their live stored_name is archived to .v<N> and freed
     for (old_path, old_state) in &baseline_map {
         if !current_source_paths.contains(old_path) {
@@ -912,6 +919,7 @@ fn run_create_flat(
                     old_state,
                     &existing_on_disk,
                     &referenced_archives,
+                    &tracked_live_names,
                     dest,
                 )
             };
@@ -1034,6 +1042,7 @@ fn run_create_flat(
                             base,
                             &existing_on_disk,
                             &referenced_archives,
+                            &tracked_live_names,
                             dest,
                         )
                     };
@@ -1102,7 +1111,7 @@ fn run_create_flat(
                         let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                         let (copied, crc32) =
                             copy_atomic_with_crc32(&df.src_path, &dest_file, pid, counter)?;
-                        df.crc32 = Some(crc32);
+                        record_copied(df, &dest_file, copied, crc32);
                         summary.bytes_transferred += copied;
                     }
                     if opts.verbose {
@@ -1458,12 +1467,15 @@ fn find_orphan_archive(
     base: &FileState,
     existing_on_disk: &HashSet<String>,
     referenced: &HashSet<String>,
+    tracked_live: &HashSet<String>,
     dest: &Path,
 ) -> Option<String> {
     let mut candidates: Vec<&String> = existing_on_disk
         .iter()
         .filter(|n| {
-            !referenced.contains(*n) && parse_version_filename(n).is_some_and(|(b, _)| b == stored)
+            !referenced.contains(*n)
+                && !tracked_live.contains(*n)
+                && parse_version_filename(n).is_some_and(|(b, _)| b == stored)
         })
         .collect();
     candidates.sort();
@@ -1637,7 +1649,7 @@ fn eval_file(df: &mut DiscoveredFile, ctx: &mut EvalContext) -> io::Result<()> {
                     let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
                     let (copied, crc32) =
                         copy_atomic_with_crc32(&df.src_path, &dest_file, ctx.pid, counter)?;
-                    df.crc32 = Some(crc32);
+                    record_copied(df, &dest_file, copied, crc32);
                     ctx.summary.bytes_transferred += copied;
                 }
                 if ctx.opts.verbose {

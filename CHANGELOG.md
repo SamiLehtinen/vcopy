@@ -4,6 +4,14 @@ All notable changes to `vcopy` starting from the initial public binary release (
 
 ## [Unreleased]
 
+### Fixed
+- **`--dry-run` wrote to the destination** when metadata had to be recovered (a missing `baseline.json`, snapshot manifest, or flat catalog was rebuilt and saved). Recovered metadata is now only saved by non-dry runs; `list`, `verify` and `restore` still rebuild and save it as before.
+- **Prune could delete files needed by a kept snapshot** whose manifest could not be read; prune now aborts instead.
+- **Flat mode could treat a tracked live file named like a version** (e.g. `notes.v1.txt`) as an orphaned archive left by an interrupted run.
+- **Invalid JSON configuration files** were re-read as CLI-format configuration and could produce mangled paths; the JSON parse error is now reported.
+- **Self-healing re-copies of missing mirror files** now record the copied size and mtime when the source changes during the copy (as new and modified files already did).
+- **`verify` (flat mode)** reports unsafe file names in the manifest instead of following them, and **`restore`** refuses to write through symlinked directories inside the output directory.
+
 ## [0.4.2] - 2026-12-01 — Data-safety fixes for interrupted runs, prune, restore, and config parsing
 
 ### Changed

@@ -790,8 +790,15 @@ pub fn load_config(path: &Path) -> Result<ConfigFile, String> {
         return Ok(cfg);
     }
 
-    // Direct CLI arguments format or unquoted key-value format
-    match parse_cli_or_keyval_config(&content) {
+    // A JSON object can never be meant as CLI arguments: re-reading invalid JSON that way can
+    // "succeed" with mangled values (e.g. a destination of `"/backup",` or `{` as a source).
+    let parsed = if trimmed.starts_with('{') {
+        Err(String::new())
+    } else {
+        // Direct CLI arguments format or unquoted key-value format
+        parse_cli_or_keyval_config(&content)
+    };
+    match parsed {
         Ok(cfg) => Ok(cfg),
         Err(cli_err) => {
             if is_json {

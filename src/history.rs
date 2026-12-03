@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Duration, Local, NaiveDateTime, Utc};
 use walkdir::WalkDir;
@@ -64,6 +65,18 @@ fn sync_file(file: &File) -> io::Result<()> {
         }
         Err(e) => Err(e),
     }
+}
+
+static PERSIST_RECOVERED_METADATA: AtomicBool = AtomicBool::new(true);
+
+/// Controls whether metadata reconstructed by orphan scan recovery is written back to the
+/// destination. Disabled for `--dry-run`, which must not modify the destination at all.
+pub fn set_persist_recovered_metadata(enabled: bool) {
+    PERSIST_RECOVERED_METADATA.store(enabled, Ordering::Relaxed);
+}
+
+fn persist_recovered_metadata() -> bool {
+    PERSIST_RECOVERED_METADATA.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +239,9 @@ pub fn load_flat_manifest_from_jsonl(dest: &Path) -> Option<FlatManifest> {
                     snapshots,
                     baseline,
                 };
-                let _ = save_flat_manifest(dest, &flat);
+                if persist_recovered_metadata() {
+                    let _ = save_flat_manifest(dest, &flat);
+                }
                 return Some(flat);
             }
         }
@@ -432,7 +447,9 @@ pub fn recover_flat_manifest_from_orphans(dest: &Path) -> Option<FlatManifest> {
         baseline,
     };
 
-    let _ = save_flat_manifest(dest, &flat);
+    if persist_recovered_metadata() {
+        let _ = save_flat_manifest(dest, &flat);
+    }
     Some(flat)
 }
 
@@ -669,7 +686,9 @@ pub fn recover_snapshot_manifest(snap_dir: &Path, snap_name: &str) -> io::Result
         state,
     };
 
-    let _ = save_manifest(snap_dir, &manifest);
+    if persist_recovered_metadata() {
+        let _ = save_manifest(snap_dir, &manifest);
+    }
     Ok(manifest)
 }
 
@@ -756,7 +775,9 @@ pub fn recover_hierarchical_baseline(dest: &Path) -> Option<SnapshotManifest> {
         state: live_states,
     };
 
-    let _ = save_baseline(dest, &manifest);
+    if persist_recovered_metadata() {
+        let _ = save_baseline(dest, &manifest);
+    }
     Some(manifest)
 }
 

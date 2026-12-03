@@ -10,7 +10,7 @@ use crate::history::{
 use crate::models::{FileState, SnapshotManifest};
 use crate::util::{
     compute_file_crc32_uncached, format_size, get_file_metadata, is_reserved_flat_name,
-    is_safe_relative_path, normalize_rel_path,
+    is_safe_flat_filename, is_safe_relative_path, normalize_rel_path,
 };
 
 #[derive(Debug, Clone)]
@@ -415,6 +415,15 @@ fn verify_standard(
     Ok(())
 }
 
+/// A flat manifest entry must name a plain file directly inside the destination; anything
+/// else (path separators, "..", reserved metadata names) is never followed.
+fn report_unsafe_flat_name(name: &str, result: &mut VerifyResult) {
+    result.corrupted.push(CorruptedFile {
+        path: name.to_string(),
+        reason: "Unsafe file name recorded in flat manifest (not followed)".to_string(),
+    });
+}
+
 fn verify_flat(opts: &VerifyOptions, dest: &Path, result: &mut VerifyResult) -> Result<(), String> {
     let flat_manifest = load_flat_manifest(dest).ok_or_else(|| {
         format!(
@@ -458,6 +467,10 @@ fn verify_flat(opts: &VerifyOptions, dest: &Path, result: &mut VerifyResult) -> 
         );
         for s in &flat_manifest.baseline.state {
             let stored_name = s.stored_name.as_deref().unwrap_or(&s.path);
+            if !is_safe_flat_filename(stored_name) {
+                report_unsafe_flat_name(stored_name, result);
+                continue;
+            }
             let file_on_disk = dest.join(stored_name);
             let display_str = format!("live/{}", stored_name);
             verify_file_state(&file_on_disk, &display_str, s, opts, result);
@@ -482,6 +495,10 @@ fn verify_flat(opts: &VerifyOptions, dest: &Path, result: &mut VerifyResult) -> 
 
         for s in &snap.state {
             if let Some(ref arch_name) = s.archive_name {
+                if !is_safe_flat_filename(arch_name) {
+                    report_unsafe_flat_name(arch_name, result);
+                    continue;
+                }
                 let file_on_disk = dest.join(arch_name);
                 let display_str = format!("archive/{}", arch_name);
                 verify_file_state(&file_on_disk, &display_str, s, opts, result);
@@ -498,6 +515,10 @@ fn verify_flat(opts: &VerifyOptions, dest: &Path, result: &mut VerifyResult) -> 
                 }
                 let resolved_name = backing_name
                     .unwrap_or_else(|| s.stored_name.as_deref().unwrap_or(s.path.as_str()));
+                if !is_safe_flat_filename(resolved_name) {
+                    report_unsafe_flat_name(resolved_name, result);
+                    continue;
+                }
                 let file_on_disk = dest.join(resolved_name);
                 let display_str = format!("snapshot:{}/{}", snap.snapshot_name, s.path);
                 verify_file_state(&file_on_disk, &display_str, s, opts, result);

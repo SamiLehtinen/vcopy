@@ -139,9 +139,18 @@ pub fn run_prune(opts: &PruneOptions, dest: &Path) -> io::Result<()> {
     // Load manifests of all snapshots that are being KEPT, sorted chronologically
     let mut kept_manifests = Vec::new();
     for s in snapshots.iter().filter(|s| to_keep.contains(&s.name)) {
-        if let Ok(m) = load_manifest(&s.path) {
-            kept_manifests.push((s.clone(), m));
-        }
+        // Without a kept snapshot's manifest, the files it needs from pruned snapshots cannot
+        // be identified (and would be migrated into the wrong snapshot or deleted): abort.
+        let m = load_manifest(&s.path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Prune aborted: cannot read manifest of kept snapshot '{}': {}",
+                    s.name, e
+                ),
+            )
+        })?;
+        kept_manifests.push((s.clone(), m));
     }
     kept_manifests.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
