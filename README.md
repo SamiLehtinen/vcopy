@@ -456,7 +456,7 @@ Because `vcopy` writes standard files directly to the target filesystem without 
 
 ## Installation & Pre-Built Binaries
 
-Pre-compiled standalone static binaries for release `v0.4.2` are available on the [GitHub Releases](https://github.com/samilehtinen/vcopy/releases) page:
+Pre-compiled standalone static binaries for release `v0.4.3` are available on the [GitHub Releases](https://github.com/samilehtinen/vcopy/releases) page:
 
 | Platform | Architecture | Target Triple | Binary Name |
 | :--- | :--- | :--- | :--- |

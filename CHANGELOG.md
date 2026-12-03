@@ -4,6 +4,8 @@ All notable changes to `vcopy` starting from the initial public binary release (
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-03 — Dry-run, prune, flat-mode, and config safety fixes
+
 ### Fixed
 - **`--dry-run` wrote to the destination** when metadata had to be recovered (a missing `baseline.json`, snapshot manifest, or flat catalog was rebuilt and saved). Recovered metadata is now only saved by non-dry runs; `list`, `verify` and `restore` still rebuild and save it as before.
 - **Prune could delete files needed by a kept snapshot** whose manifest could not be read; prune now aborts instead.
